@@ -54,6 +54,7 @@ from remory.wizard import (
 from remory.wizard import _strings as _wizard_strings
 
 __all__ = [
+    "NoConversationsError",
     "TopicExistsError",
     "TopicIncompleteError",
     "TopicMissingError",
@@ -85,6 +86,10 @@ class TopicIncompleteError(Exception):
         super().__init__(f"topic {name!r} is incomplete: {reason}")
         self.name = name
         self.reason = reason
+
+
+class NoConversationsError(Exception):
+    """`remory continue` (no arg) found no topic with a prior chat to resume."""
 
 
 class TopicExistsError(Exception):
@@ -213,6 +218,14 @@ def format_error(exc: BaseException, *, data_dir: Path) -> tuple[str, int]:
         msg = (
             f"Topic {exc.name!r} is in an incomplete state.\n"
             "Run remory doctor to inspect — init could overwrite partial files.\n"
+        )
+        return msg, 2
+
+    if isinstance(exc, NoConversationsError):
+        # `remory continue` with no arg and no topic that has a prior chat.
+        msg = (
+            "No conversations yet — start one with 'remory chat <topic>'.\n"
+            "See 'remory topics' for what's set up.\n"
         )
         return msg, 2
 

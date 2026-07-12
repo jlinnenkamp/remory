@@ -27,12 +27,14 @@ from remory import config as cfgmod
 from remory.cli.errors import TopicExistsError, format_error
 from remory.commands import (
     chat_cmd,
+    continue_cmd,
     doctor_cmd,
     init_cmd,
     sleep_cmd,
     state_cmd,
     stats_cmd,
     topics_cmd,
+    update_cmd,
     version_cmd,
 )
 from remory.commands import (
@@ -506,6 +508,31 @@ def cmd_chat(
     """Start an interactive Claude Code chat in the topic directory."""
     try:
         chat_cmd.run_chat(topic_name=topic_name, continue_session=continue_session)
+    except (KeyboardInterrupt, Exception) as exc:
+        _emit_and_exit(exc)
+
+
+@app.command("continue")
+def cmd_continue(
+    topic_name: Annotated[
+        str | None,
+        typer.Argument(help="Topic to resume. Omit to resume your most recent conversation."),
+    ] = None,
+) -> None:
+    """Resume your most recent conversation (or a specific topic)."""
+    try:
+        continue_cmd.run_continue(topic_name=topic_name)
+    except (KeyboardInterrupt, Exception) as exc:
+        _emit_and_exit(exc)
+
+
+@app.command("update")
+def cmd_update() -> None:
+    """Update Remory to the latest version (via pipx)."""
+    try:
+        code = update_cmd.run_update()
+        if code != 0:
+            raise typer.Exit(code=code)
     except (KeyboardInterrupt, Exception) as exc:
         _emit_and_exit(exc)
 
