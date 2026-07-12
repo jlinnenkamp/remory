@@ -14,7 +14,12 @@ from remory.locking import topic_lock
 from remory.raw import RawEntry, RawFrontmatter, RawSource, RawStatus, read_raw, write_raw
 from remory.schema import SchemaSection, load_builtin
 from remory.sleep.extract import ExtractCandidate
-from remory.sleep.merge import MergeError, append_only_merge, merge_section
+from remory.sleep.merge import (
+    MergeError,
+    _degenerate_reason,
+    append_only_merge,
+    merge_section,
+)
 from remory.topic import Knobs
 from tests.fakes.fake_backend import FakeBackend
 
@@ -62,6 +67,35 @@ def _lookup(entries: list[RawEntry]) -> dict[str, RawEntry]:
         rel = f"raw/{e.path.parent.name}/{e.path.name}"
         out[rel] = e
     return out
+
+
+# ---------------------------------------------------------------------------
+# _degenerate_reason
+# ---------------------------------------------------------------------------
+
+
+def test_degenerate_reason_empty_string_is_rejected() -> None:
+    assert _degenerate_reason("") == "empty or whitespace-only"
+
+
+def test_degenerate_reason_whitespace_only_is_rejected() -> None:
+    assert _degenerate_reason("  \n\t\n  ") == "empty or whitespace-only"
+
+
+def test_degenerate_reason_bare_hash_is_rejected() -> None:
+    assert _degenerate_reason("#") == "starts with a top-level heading"
+
+
+def test_degenerate_reason_leading_top_level_heading_is_rejected() -> None:
+    assert _degenerate_reason("# Heading\n\nsome body\n") == "starts with a top-level heading"
+
+
+def test_degenerate_reason_valid_prose_passes() -> None:
+    assert _degenerate_reason("You are good at deep-focus work.\n") is None
+
+
+def test_degenerate_reason_valid_bulleted_list_passes() -> None:
+    assert _degenerate_reason("- one thing\n- another thing\n") is None
 
 
 # ---------------------------------------------------------------------------
@@ -149,6 +183,111 @@ def test_merge_section_append_only_precondition_violated_raises() -> None:
             revise=False,
         )
     assert backend.headless_calls == []
+
+
+def test_merge_section_valid_first_try_returns_unchanged_with_one_call() -> None:
+    backend = FakeBackend(headless_results=[_result("You are good at deep-focus work.\n")])
+    candidate = ExtractCandidate(text="x", evidence="raw/2026/2026-05-09-0930.md")
+    out = merge_section(
+        backend=backend,
+        section=_skills_section(),
+        current_text="OLD",
+        candidates=[candidate],
+        persona="P",
+        knobs=_KNOBS,
+        revise=False,
+    )
+    assert out == "You are good at deep-focus work.\n"
+    assert len(backend.headless_calls) == 1
+
+
+def test_merge_section_empty_first_then_valid_on_stricter_retry_returns_valid() -> None:
+    backend = FakeBackend(
+        headless_results=[
+            _result("   \n"),  # degenerate: whitespace-only
+            _result("You are good at deep-focus work.\n"),  # valid on stricter retry
+        ]
+    )
+    candidate = ExtractCandidate(text="x", evidence="raw/2026/2026-05-09-0930.md")
+    out = merge_section(
+        backend=backend,
+        section=_skills_section(),
+        current_text="OLD",
+        candidates=[candidate],
+        persona="P",
+        knobs=_KNOBS,
+        revise=False,
+    )
+    assert out == "You are good at deep-focus work.\n"
+    assert len(backend.headless_calls) == 2
+    second = backend.headless_calls[1]["prompt"]
+    assert isinstance(second, str)
+    # The stricter clamp text is present on the retry prompt.
+    assert "your previous attempt was empty or was just a heading" in second
+
+
+def test_merge_section_leading_heading_first_then_valid_on_retry_returns_valid() -> None:
+    backend = FakeBackend(
+        headless_results=[
+            _result("# Skills\n\nsome body\n"),  # degenerate: leading heading
+            _result("You are good at deep-focus work.\n"),  # valid on stricter retry
+        ]
+    )
+    candidate = ExtractCandidate(text="x", evidence="raw/2026/2026-05-09-0930.md")
+    out = merge_section(
+        backend=backend,
+        section=_skills_section(),
+        current_text="OLD",
+        candidates=[candidate],
+        persona="P",
+        knobs=_KNOBS,
+        revise=False,
+    )
+    assert out == "You are good at deep-focus work.\n"
+    assert len(backend.headless_calls) == 2
+
+
+def test_merge_section_degenerate_on_both_attempts_raises_merge_error() -> None:
+    backend = FakeBackend(
+        headless_results=[
+            _result(""),  # degenerate first
+            _result("# Still just a heading\n"),  # degenerate on stricter retry
+        ]
+    )
+    candidate = ExtractCandidate(text="x", evidence="raw/2026/2026-05-09-0930.md")
+    with pytest.raises(MergeError, match="degenerate output after stricter retry"):
+        merge_section(
+            backend=backend,
+            section=_skills_section(),
+            current_text="OLD",
+            candidates=[candidate],
+            persona="P",
+            knobs=_KNOBS,
+            revise=False,
+        )
+    assert len(backend.headless_calls) == 2
+
+
+def test_merge_section_revise_empty_then_valid_returns_valid_revise_output() -> None:
+    backend = FakeBackend(
+        headless_results=[
+            _result("valid draft body\n"),  # draft: valid first try
+            _result("  \n"),  # revise: degenerate first
+            _result("revised body\n"),  # revise: valid on stricter retry
+        ]
+    )
+    candidate = ExtractCandidate(text="x", evidence="raw/2026/2026-05-09-0930.md")
+    out = merge_section(
+        backend=backend,
+        section=_skills_section(),
+        current_text="OLD",
+        candidates=[candidate],
+        persona="P",
+        knobs=_KNOBS,
+        revise=True,
+    )
+    assert out == "revised body\n"
+    assert len(backend.headless_calls) == 3
 
 
 # ---------------------------------------------------------------------------

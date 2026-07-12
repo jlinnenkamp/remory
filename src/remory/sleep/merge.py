@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC
 
 from tenacity import (
@@ -83,6 +83,57 @@ def _invoke_with_retries(backend: Backend, *, prompt: str) -> str:
     raise RuntimeError("unreachable: tenacity Retrying exited loop without returning or raising")
 
 
+def _degenerate_reason(text: str) -> str | None:
+    """Return a short reason if merge output is degenerate, else None.
+
+    Degeneracy is defined narrowly (no length heuristics, no refusal/apology
+    string-matching):
+
+    * empty or whitespace-only output, or
+    * output whose first non-empty line, after ``lstrip()``, is a top-level
+      ATX heading (equals ``"#"`` or starts with ``"# "``). The merge prompt
+      explicitly forbids the section heading ("output only the body"), so a
+      leading top-level heading is a clear violation.
+    """
+    stripped = text.strip()
+    if not stripped:
+        return "empty or whitespace-only"
+    first_line = next(line for line in text.splitlines() if line.strip())
+    first_line = first_line.lstrip()
+    if first_line == "#" or first_line.startswith("# "):
+        return "starts with a top-level heading"
+    return None
+
+
+def _invoke_validated(
+    backend: Backend,
+    *,
+    build_prompt: Callable[[bool], str],
+    section: SchemaSection,
+) -> str:
+    """Invoke the merger and enforce the two-tier anti-degeneracy policy.
+
+    ``build_prompt`` renders the prompt for a given ``stricter`` flag. The
+    first attempt uses ``stricter=False``; if the output is degenerate we
+    WARNING-log and retry once with ``stricter=True``. If the retry is still
+    degenerate, :class:`MergeError` is raised (the orchestrator maps this to
+    a clean abort -- no partial write).
+    """
+    text = _invoke_with_retries(backend, prompt=build_prompt(False))
+    reason = _degenerate_reason(text)
+    if reason is None:
+        return text
+    _log.warning(
+        "merge: degenerate output; retrying with stricter prompt",
+        extra={"section_id": section.id, "stage": "merge", "reason": reason},
+    )
+    text = _invoke_with_retries(backend, prompt=build_prompt(True))
+    reason = _degenerate_reason(text)
+    if reason is None:
+        return text
+    raise MergeError(f"merger returned degenerate output after stricter retry: {reason}")
+
+
 def merge_section(
     *,
     backend: Backend,
@@ -100,12 +151,24 @@ def merge_section(
         * ``candidates`` is non-empty.
 
     On ``revise=True`` a second backend call is made with the
-    generate-then-revise prompt; the second output replaces the first.
+    generate-then-revise prompt; the second output replaces the first. The
+    draft is validated (see below) before it is fed into the revise prompt.
 
     Backend errors during merge bubble up as :class:`BackendInvocationError`
     or :class:`BackendOutputError`; the orchestrator translates them into a
-    :class:`SleepError` with ``stage="merge"``. ``BackendOutputError`` is
-    not retried here -- there is no stricter-prompt sub-policy for merge.
+    :class:`SleepError` with ``stage="merge"``.
+
+    Anti-degeneracy policy (two-tier, mirrors extract):
+        Each backend call's output is checked by :func:`_degenerate_reason`.
+        Output that is empty/whitespace-only, or whose first non-empty line
+        is a top-level heading, is degenerate -- the merge prompt forbids the
+        heading, so a bare section body is required. On degeneracy we retry
+        ONCE with a stricter prompt. If the output is still degenerate,
+        :class:`MergeError` is raised. The orchestrator maps this to a clean
+        abort: ``state.md`` is untouched, the raw entries stay PENDING, and
+        the pre-sleep ``.bak`` remains -- nothing is written partially. This
+        applies independently to the draft call and (when ``revise=True``)
+        the revise call.
     """
     if section.append_only:
         raise MergeError(
@@ -123,13 +186,18 @@ def merge_section(
         persona=persona,
         knobs=knobs,
     )
-    prompt = render_merge_prompt(ctx)
-    draft = _invoke_with_retries(backend, prompt=prompt)
+
+    def build_draft_prompt(stricter: bool) -> str:
+        return render_merge_prompt(ctx, stricter=stricter)
+
+    draft = _invoke_validated(backend, build_prompt=build_draft_prompt, section=section)
     if not revise:
         return draft
 
-    revise_prompt = render_merge_revise_prompt(ctx, draft=draft)
-    return _invoke_with_retries(backend, prompt=revise_prompt)
+    def build_revise_prompt(stricter: bool) -> str:
+        return render_merge_revise_prompt(ctx, draft=draft, stricter=stricter)
+
+    return _invoke_validated(backend, build_prompt=build_revise_prompt, section=section)
 
 
 # ---------------------------------------------------------------------------

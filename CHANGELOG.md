@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `remory sleep` no longer silently blanks a section when the model
+  returns empty or heading-only output for it. The merge stage now
+  validates each section's rewrite and retries once with a stricter
+  instruction; if the output is still degenerate it aborts the sleep
+  cleanly — `state.md` untouched, raw entries left pending, the
+  pre-sleep backup in place — instead of writing an empty section and
+  reporting success.
+
 ## [0.2.0] - 2026-07-12
 
 ### Added
