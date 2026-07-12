@@ -16,12 +16,18 @@ from remory.backends.base import (
     HeadlessResult,
 )
 from remory.locking import topic_lock
-from remory.raw import RawFrontmatter, RawSource, RawStatus, write_raw
+from remory.raw import RawEntry, RawFrontmatter, RawSource, RawStatus, read_raw, write_raw
 from remory.schema import load_builtin
+from remory.sleep import extract as extract_mod
 from remory.sleep.extract import (
     ExtractCandidate,
     ExtractError,
+    ExtractResult,
+    _merge_results,  # pyright: ignore[reportPrivateUsage]
+    _partition_by_chars,  # pyright: ignore[reportPrivateUsage]
     extract,
+    extract_batch_count,
+    oversized_entries,
 )
 from remory.topic import Knobs, Topic, TopicMeta
 from tests.fakes.fake_backend import FakeBackend
@@ -282,3 +288,167 @@ def test_extract_output_error_in_orchestrator_does_not_retry_via_tenacity(
     with pytest.raises(BackendOutputError):
         extract(backend=backend, topic=topic, pending=pending)
     assert len(backend.headless_calls) == 1
+
+
+# ---------------------------------------------------------------------------
+# Batching
+# ---------------------------------------------------------------------------
+
+
+def _plain_entry(body: str, *, name: str = "2026-05-09-0930.md") -> RawEntry:
+    """Build a RawEntry off disk for the pure-helper tests (body drives size)."""
+    fm = RawFrontmatter(
+        created=datetime(2026, 5, 9, 9, 30, tzinfo=UTC),
+        source=RawSource.INGESTED,
+        status=RawStatus.PENDING,
+    )
+    return RawEntry(path=Path("raw") / "2026" / name, frontmatter=fm, body=body)
+
+
+def _skills_payload(rel: str, text: str) -> str:
+    return json.dumps({"skills_and_strengths": [{"text": text, "evidence": rel}]})
+
+
+def test_extract_single_batch_makes_exactly_one_backend_call_and_result_matches(
+    tmp_path: Path,
+) -> None:
+    """Regression: with one batch, extract is byte-identical to the pre-batching
+    single call -- exactly one backend call, same result."""
+    topic = _make_topic(tmp_path)
+    raw_path = _seed_pending_raw(tmp_path, datetime(2026, 5, 9, 9, 30, tzinfo=UTC))
+    pending = [read_raw(raw_path)]
+    backend = FakeBackend(headless_results=[_result(_good_payload())])
+
+    result = extract(backend=backend, topic=topic, pending=pending)
+
+    assert len(backend.headless_calls) == 1
+    skills = result.for_section("skills_and_strengths")
+    assert len(skills) == 1
+    assert skills[0].text == "User prefers solo deep-focus work"
+    assert skills[0].evidence == "raw/2026/2026-05-09-0930.md"
+    assert result.for_section("hard_constraints") == ()
+
+
+def test_extract_multi_batch_makes_one_call_per_batch_and_unions_results(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A small budget forces two batches; extract calls the backend once per
+    batch and unions same-section candidates in chronological/batch order."""
+    monkeypatch.setattr(extract_mod, "EXTRACT_BATCH_CHARS", 6)
+    topic = _make_topic(tmp_path)
+    p0 = _seed_pending_raw(tmp_path, datetime(2026, 5, 9, 9, 30, tzinfo=UTC))
+    p1 = _seed_pending_raw(tmp_path, datetime(2026, 5, 9, 9, 40, tzinfo=UTC))
+    pending = [read_raw(p0), read_raw(p1)]
+    rel0 = f"raw/{p0.parent.name}/{p0.name}"
+    rel1 = f"raw/{p1.parent.name}/{p1.name}"
+    backend = FakeBackend(
+        headless_results=[
+            _result(_skills_payload(rel0, "first")),
+            _result(_skills_payload(rel1, "second")),
+        ]
+    )
+
+    result = extract(backend=backend, topic=topic, pending=pending)
+
+    assert len(backend.headless_calls) == 2
+    skills = result.for_section("skills_and_strengths")
+    assert [c.text for c in skills] == ["first", "second"]
+    assert [c.evidence for c in skills] == [rel0, rel1]
+
+
+def test_extract_one_malformed_batch_aborts_whole_extract(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A batch that stays malformed after its stricter retry raises
+    ExtractError, aborting the whole (multi-batch) extract."""
+    monkeypatch.setattr(extract_mod, "EXTRACT_BATCH_CHARS", 6)
+    topic = _make_topic(tmp_path)
+    p0 = _seed_pending_raw(tmp_path, datetime(2026, 5, 9, 9, 30, tzinfo=UTC))
+    p1 = _seed_pending_raw(tmp_path, datetime(2026, 5, 9, 9, 40, tzinfo=UTC))
+    pending = [read_raw(p0), read_raw(p1)]
+    backend = FakeBackend(
+        headless_results=[
+            _result("garbage 1"),
+            _result("garbage 2"),
+        ]
+    )
+
+    with pytest.raises(ExtractError, match="malformed"):
+        extract(backend=backend, topic=topic, pending=pending)
+    # Batch 1 exhausted its two attempts; batch 2 was never reached.
+    assert len(backend.headless_calls) == 2
+
+
+def test_extract_emits_per_batch_progress_strings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(extract_mod, "EXTRACT_BATCH_CHARS", 6)
+    topic = _make_topic(tmp_path)
+    p0 = _seed_pending_raw(tmp_path, datetime(2026, 5, 9, 9, 30, tzinfo=UTC))
+    p1 = _seed_pending_raw(tmp_path, datetime(2026, 5, 9, 9, 40, tzinfo=UTC))
+    pending = [read_raw(p0), read_raw(p1)]
+    rel0 = f"raw/{p0.parent.name}/{p0.name}"
+    rel1 = f"raw/{p1.parent.name}/{p1.name}"
+    backend = FakeBackend(
+        headless_results=[
+            _result(_skills_payload(rel0, "first")),
+            _result(_skills_payload(rel1, "second")),
+        ]
+    )
+    captured: list[str] = []
+
+    extract(backend=backend, topic=topic, pending=pending, progress=captured.append)
+
+    assert "Extracting batch 1/2…" in captured
+    assert "Extracting batch 2/2…" in captured
+
+
+def test_partition_by_chars_greedy_accumulates_in_order_under_budget() -> None:
+    entries = [_plain_entry("aaa"), _plain_entry("bbb"), _plain_entry("ccc")]
+    batches = _partition_by_chars(entries, budget=6)
+    assert [[e.body for e in b] for b in batches] == [["aaa", "bbb"], ["ccc"]]
+
+
+def test_partition_by_chars_single_over_budget_entry_gets_its_own_batch() -> None:
+    entries = [_plain_entry("aa"), _plain_entry("x" * 100), _plain_entry("bb")]
+    batches = _partition_by_chars(entries, budget=5)
+    assert [[e.body for e in b] for b in batches] == [["aa"], ["x" * 100], ["bb"]]
+
+
+def test_partition_by_chars_empty_input_returns_no_batches() -> None:
+    assert _partition_by_chars([], budget=10) == []
+
+
+def test_extract_batch_count_reads_module_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    entries = [_plain_entry("aaa"), _plain_entry("bbb"), _plain_entry("ccc")]
+    monkeypatch.setattr(extract_mod, "EXTRACT_BATCH_CHARS", 6)
+    assert extract_batch_count(entries) == 2
+    # Empty pending still reports at least one batch.
+    assert extract_batch_count([]) == 1
+
+
+def test_oversized_entries_flags_bodies_over_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    small = _plain_entry("aa", name="2026-05-09-0930.md")
+    big = _plain_entry("x" * 50, name="2026-05-09-0940.md")
+    monkeypatch.setattr(extract_mod, "EXTRACT_BATCH_CHARS", 10)
+    assert oversized_entries([small, big]) == [big]
+
+
+def test_merge_results_concatenates_same_section_candidates_in_order() -> None:
+    a = ExtractResult(
+        candidates_by_section={
+            "s": (ExtractCandidate(text="a1", evidence="raw/2026/a.md"),),
+        }
+    )
+    b = ExtractResult(
+        candidates_by_section={
+            "s": (ExtractCandidate(text="b1", evidence="raw/2026/b.md"),),
+            "t": (ExtractCandidate(text="t1", evidence="raw/2026/c.md"),),
+        }
+    )
+    merged = _merge_results([a, b])
+    assert [c.text for c in merged.for_section("s")] == ["a1", "b1"]
+    assert [c.text for c in merged.for_section("t")] == ["t1"]

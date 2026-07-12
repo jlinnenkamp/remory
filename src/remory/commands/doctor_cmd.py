@@ -64,6 +64,7 @@ from remory.raw import (
     pending_is_oversized,
 )
 from remory.schema import SchemaError
+from remory.sleep.extract import extract_batch_count, oversized_entries
 from remory.state import (
     StateParseError,
     is_canonical,
@@ -442,20 +443,40 @@ def _check_topic(topic_dir: Path, *, strict: bool) -> list[CheckResult]:
     # check and the orphan check below (do not list twice).
     pending_entries = list_raw(topic_dir, status=RawStatus.PENDING)
 
-    # Oversized pending volume: extract sends all pending bodies into one
-    # LLM prompt with no ceiling; past a heuristic size the call slows or
-    # fails opaquely. Nudge the user to consolidate before that cliff.
+    # Large pending volume: sleep now splits extract into char-budget
+    # batches, so a large pile consolidates reliably; we just nudge the user
+    # to consolidate and note how many batches to expect. The one residual
+    # failure mode is a single raw entry larger than one batch (bodies are
+    # never sub-split) -- flag that explicitly.
     pending_chars = pending_char_count(pending_entries)
-    if pending_is_oversized(pending_chars):
+    over = oversized_entries(pending_entries)
+    # Fire when the total pile is large OR a single entry's own body exceeds
+    # one batch. The second condition matters independently: a lone ~150k-char
+    # entry sits under the 200k warn threshold yet still can't be split, so it
+    # would otherwise be silent on both this row and the sleep heads-up.
+    if pending_is_oversized(pending_chars) or over:
+        batch_count = extract_batch_count(pending_entries)
+        volume = format_pending_volume(len(pending_entries), pending_chars)
+        consolidate = (
+            f"sleep will extract this in {batch_count} batches — consider "
+            f"'remory sleep {name}' to consolidate."
+        )
+        if over:
+            # Lead with the oversized-entry caveat: it is the residual failure
+            # mode that batching can't fix.
+            detail = (
+                f"One entry is itself oversized "
+                f"({max(len(e.body) for e in over)} chars); "
+                f"extraction may still fail for it. {volume}; {consolidate}"
+            )
+        else:
+            detail = f"{volume}; {consolidate}"
         rows.append(
             CheckResult(
                 id=f"topic:{name}/pending_oversized",
                 status=CheckStatus.WARN,
                 label=label,
-                detail=(
-                    f"{format_pending_volume(len(pending_entries), pending_chars)}; "
-                    f"run 'remory sleep {name}' before extract slows or fails."
-                ),
+                detail=detail,
             ),
         )
 
