@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `remory sleep` records a dated supersession note
+  (`> Updated <date>: previously X; now Y`) when new evidence overrides an
+  earlier statement in a section, so a change of mind stays visible in
+  `state.md` instead of silently overwriting the old fact. A new per-section
+  `supersession_notes` schema flag (default on; the workout topic's rolling
+  session log opts out) controls this, and notes are capped at the five most
+  recent per section.
+
 ### Changed
 
 - `remory sleep` splits the extract step into batches when a topic has a
@@ -15,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (doctor + sleep) now notes the batch count instead of a possible
   failure. A single raw entry larger than one batch is still flagged as
   possibly failing (it can't be split).
+- During sleep, a candidate update citing an evidence file that doesn't
+  exist now aborts the merge cleanly (raws stay pending, the pre-sleep
+  backup intact) instead of silently entering `state.md` — this catches
+  hallucinated citations.
 
 ### Fixed
 

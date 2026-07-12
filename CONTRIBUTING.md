@@ -36,7 +36,7 @@ Tests that need to drive a conversation use the `fake_claude` script, placed fir
 
 ## Schema authoring
 
-To add a new topic schema (built-in or user), see [`docs/schemas.md`](docs/schemas.md). The short version: YAML, sections declared in order, optional `append_only` per section, defaults for tone and strictness, and an optional `wizard_questions` block that the first-run wizard reads. Built-in schemas live in `src/remory/schemas_builtin/` and are reserved against user override; user schemas live in `$XDG_CONFIG_HOME/remory/schemas/`.
+To add a new topic schema (built-in or user), see [`docs/schemas.md`](docs/schemas.md). The short version: YAML, sections declared in order, optional `append_only` and `supersession_notes` (default on; opt a rolling-log section out) per section, defaults for tone and strictness, and an optional `wizard_questions` block that the first-run wizard reads. Built-in schemas live in `src/remory/schemas_builtin/` and are reserved against user override; user schemas live in `$XDG_CONFIG_HOME/remory/schemas/`.
 
 ## Scope and the ADR process
 

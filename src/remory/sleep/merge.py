@@ -22,7 +22,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Callable, Mapping, Sequence
-from datetime import UTC
+from datetime import UTC, datetime
 from pathlib import Path
 
 from tenacity import (
@@ -41,6 +41,7 @@ from remory.raw import RawEntry
 from remory.schema import SchemaSection
 from remory.sleep.extract import ExtractCandidate
 from remory.sleep.prompts import (
+    MergeCandidateView,
     MergeContext,
     render_merge_prompt,
     render_merge_revise_prompt,
@@ -56,6 +57,20 @@ __all__ = [
 
 
 _log = logging.getLogger("remory.sleep.merge")
+
+
+def _evidence_date_iso(created: datetime) -> str:
+    """Resolve a raw entry's ``created`` timestamp to a ``YYYY-MM-DD`` string.
+
+    UTC-normalised when tz-aware; naive datetimes are formatted as-is (never
+    silently shifted by local-clock skew). Shared by :func:`append_only_merge`
+    (the ``append_only`` bullet date) and :func:`merge_section` (the
+    supersession-note date in :class:`MergeCandidateView`) so both stamp the
+    evidence date via one chain -- the invariant ADR-0013 relies on.
+    """
+    if created.tzinfo is None:
+        return created.strftime("%Y-%m-%d")
+    return created.astimezone(UTC).strftime("%Y-%m-%d")
 
 
 class MergeError(Exception):
@@ -141,12 +156,44 @@ def _invoke_validated(
     raise MergeError(f"merger returned degenerate output after stricter retry: {reason}")
 
 
+def _build_candidate_views(
+    candidates: Sequence[ExtractCandidate],
+    raw_lookup: Mapping[str, RawEntry],
+    section: SchemaSection,
+) -> tuple[MergeCandidateView, ...]:
+    """Resolve each candidate's evidence date into a :class:`MergeCandidateView`.
+
+    Uses the SAME ``raw_lookup`` chain as :func:`append_only_merge`: an
+    evidence path with no matching entry raises :class:`MergeError` (ADR-0013,
+    review revision #5). This resolves BEFORE the prompt is rendered, so a
+    hallucinated-but-regex-valid citation aborts the sleep cleanly instead of
+    silently entering ``state.md``.
+    """
+    views: list[MergeCandidateView] = []
+    for candidate in candidates:
+        entry = raw_lookup.get(candidate.evidence)
+        if entry is None:
+            raise MergeError(
+                f"merge_section: unknown evidence {candidate.evidence!r} in section "
+                f"{section.id!r}; not in raw_lookup"
+            )
+        views.append(
+            MergeCandidateView(
+                text=candidate.text,
+                evidence=candidate.evidence,
+                date_iso=_evidence_date_iso(entry.frontmatter.created),
+            )
+        )
+    return tuple(views)
+
+
 def merge_section(
     *,
     backend: Backend,
     section: SchemaSection,
     current_text: str,
     candidates: Sequence[ExtractCandidate],
+    raw_lookup: Mapping[str, RawEntry],
     persona: str,
     knobs: Knobs,
     revise: bool,
@@ -157,6 +204,8 @@ def merge_section(
     Preconditions:
         * ``section.append_only is False``.
         * ``candidates`` is non-empty.
+        * every ``candidate.evidence`` resolves in ``raw_lookup`` (else
+          :class:`MergeError`, mirroring :func:`append_only_merge`).
 
     On ``revise=True`` a second backend call is made with the
     generate-then-revise prompt; the second output replaces the first. The
@@ -191,7 +240,7 @@ def merge_section(
     ctx = MergeContext(
         section=section,
         current_section_text=current_text,
-        candidates=tuple(candidates),
+        candidates=_build_candidate_views(candidates, raw_lookup, section),
         persona=persona,
         knobs=knobs,
     )
@@ -304,14 +353,9 @@ def append_only_merge(
             )
             continue
         # D4.1: zero-padded UTC date from RawEntry.frontmatter.created.
-        created = entry.frontmatter.created
-        if created.tzinfo is None:
-            # Defensive: created is expected to carry tzinfo. If it does not,
-            # interpret as UTC for the date conversion -- never silently let
-            # local-clock skew change the date.
-            date_iso = created.strftime("%Y-%m-%d")
-        else:
-            date_iso = created.astimezone(UTC).strftime("%Y-%m-%d")
+        # Naive datetimes are formatted as-is (never silently shifted by
+        # local-clock skew). Shared with merge_section via _evidence_date_iso.
+        date_iso = _evidence_date_iso(entry.frontmatter.created)
         bullets.append(_format_bullet(date_iso, text_normalised, candidate.evidence))
 
     if not bullets:

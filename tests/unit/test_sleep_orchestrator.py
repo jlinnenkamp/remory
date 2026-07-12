@@ -14,7 +14,7 @@ import pytest
 from remory import paths
 from remory.backends.base import HeadlessMeta, HeadlessResult
 from remory.locking import LockBusyError, topic_lock
-from remory.raw import RawFrontmatter, RawSource, RawStatus, list_raw, write_raw
+from remory.raw import RawFrontmatter, RawSource, RawStatus, list_raw, read_raw, write_raw
 from remory.schema import load_builtin
 from remory.sleep import (
     SectionOutcome,
@@ -819,6 +819,149 @@ def test_sleep_preserved_drift_leaves_state_md_canonical_no_strict_regression(
 
 
 # ---------------------------------------------------------------------------
+# Supersession notes (ADR-0013)
+# ---------------------------------------------------------------------------
+
+
+def _note(date: str, tag: str) -> str:
+    return f"> Updated {date}: previously {tag}-old; now {tag}-new. (evidence: raw/2026/{tag}.md)\n"
+
+
+def _seed_state_with_section_body(
+    seeded: SeededTopic,
+    *,
+    section_id: str,
+    body: str,
+) -> None:
+    """Overwrite state.md so schema section ``section_id`` starts with ``body``.
+
+    All other schema sections get an empty-ish body. Used to pre-seed
+    supersession notes into a specific section before a sleep run.
+    """
+    schema = load_builtin(seeded.schema_name)
+    sections = [
+        StateSection(title=s.title, body=body if s.id == section_id else "\n")
+        for s in schema.sections
+    ]
+    doc = StateDoc(
+        frontmatter=StateFrontmatter(
+            schema=seeded.schema_name,
+            schema_version=schema.version,
+            last_consolidated=None,
+            entries_consolidated=0,
+        ),
+        sections=sections,
+    )
+    with topic_lock(seeded.topic_dir):
+        write_state(paths.state_file(seeded.topic_dir), doc)
+
+
+def test_sleep_preexisting_supersession_note_in_merged_section_survives(
+    seeded_topic: SeededTopic,
+) -> None:
+    """Revision #3: a pre-existing ``> Updated`` note in an LLM-merged section
+    survives a full sleep when the merge output preserves it (the prompt tells
+    the model to) -- it is not stripped by the harness."""
+    note = _note("2026-05-09", "leaning")
+    # Seed the MERGED skills section with a pre-existing note, then have its
+    # merge output preserve it (the prompt instructs the model to). The harness
+    # must not strip it on the way into state.md.
+    _seed_state_with_section_body(
+        seeded_topic,
+        section_id="skills_and_strengths",
+        body="You are good at deep-focus work.\n\n" + note,
+    )
+    merged_skills = "You are good at deep-focus work and pairing.\n\n" + note
+    backend = FakeBackend(
+        headless_results=[
+            _result(_job_profile_extract_payload(seeded_topic)),
+            _result(merged_skills),  # skills draft preserves the note
+            _result(merged_skills),  # skills revise preserves the note
+            _result("(constraints) drafted body\n"),
+            _result("(constraints) revised body\n"),
+            _result("# Review\n\nok\n"),
+        ]
+    )
+    sleep(topic_dir=seeded_topic.topic_dir, backend=backend)
+
+    state_after = read_state(paths.state_file(seeded_topic.topic_dir))
+    skills = next(s for s in state_after.sections if s.title == "Skills and strengths")
+    assert "> Updated 2026-05-09:" in skills.body
+
+
+def test_sleep_prunes_supersession_notes_to_five_newest_including_no_candidate_section(
+    seeded_topic: SeededTopic,
+) -> None:
+    """Revision #6: pruning runs for a no-candidate section too. Seed
+    ``current_leaning`` (which receives no candidate) with SIX notes; after
+    sleep only the five newest-dated survive."""
+    six_notes = (
+        "You lean toward a team-lead role.\n\n"
+        + _note("2026-01-01", "jan")
+        + _note("2026-02-01", "feb")
+        + _note("2026-03-01", "mar")
+        + _note("2026-04-01", "apr")
+        + _note("2026-05-01", "may")
+        + _note("2026-06-01", "jun")
+    )
+    _seed_state_with_section_body(seeded_topic, section_id="current_leaning", body=six_notes)
+    # Extract gives candidates only to skills_and_strengths; current_leaning is
+    # skipped_no_candidates and carries its seeded body (6 notes) through the
+    # prune pass.
+    p0 = seeded_topic.pending_paths[0]
+    rel0 = f"raw/{p0.parent.name}/{p0.name}"
+    payload = json.dumps({"skills_and_strengths": [{"text": "x", "evidence": rel0}]})
+    backend = FakeBackend(
+        headless_results=[
+            _result(payload),
+            _result("(skills) draft\n"),
+            _result("(skills) revised\n"),
+            _result("# Review\n\nok\n"),
+        ]
+    )
+    sleep(topic_dir=seeded_topic.topic_dir, backend=backend)
+
+    state_after = read_state(paths.state_file(seeded_topic.topic_dir))
+    leaning = next(s for s in state_after.sections if s.title == "Current leaning")
+    note_dates = [
+        ln.split()[2].rstrip(":") for ln in leaning.body.splitlines() if ln.startswith("> Updated ")
+    ]
+    # Five newest dates kept; the oldest (2026-01-01) dropped.
+    assert note_dates == ["2026-02-01", "2026-03-01", "2026-04-01", "2026-05-01", "2026-06-01"]
+    assert "2026-01-01" not in leaning.body
+
+
+def test_sleep_merge_section_bad_evidence_aborts_cleanly_raws_pending_backup_present(
+    seeded_topic: SeededTopic,
+) -> None:
+    """Revision #5: a candidate in an LLM-merged section citing evidence that is
+    not a real pending raw (a hallucinated-but-regex-valid path) aborts the
+    sleep at the merge stage -- raws stay PENDING, the pre-sleep backup remains,
+    and state.md is untouched."""
+    state_path = paths.state_file(seeded_topic.topic_dir)
+    state_before = state_path.read_bytes()
+    payload = json.dumps(
+        {"skills_and_strengths": [{"text": "x", "evidence": "raw/2026/hallucinated.md"}]}
+    )
+    # Only the extract response is consumed: merge_section resolves candidate
+    # evidence BEFORE any backend call, so it raises before drafting.
+    backend = FakeBackend(headless_results=[_result(payload)])
+
+    with pytest.raises(SleepError) as excinfo:
+        sleep(topic_dir=seeded_topic.topic_dir, backend=backend)
+    err = excinfo.value
+    assert err.stage == "merge"
+    # state.md byte-for-byte unchanged.
+    assert state_path.read_bytes() == state_before
+    # Raws still pending.
+    pending_after = list_raw(seeded_topic.topic_dir, status=RawStatus.PENDING)
+    assert len(pending_after) == 2
+    # Backup was taken before merge and is an available recovery path.
+    assert err.backup_path is not None
+    assert err.backup_path.exists()
+
+
+# ---------------------------------------------------------------------------
 # Large-pending batching heads-up (informational)
 # ---------------------------------------------------------------------------
 
@@ -1071,6 +1214,7 @@ def test_merge_section_forwards_cwd_to_backend_headless(
     p0 = seeded_topic.pending_paths[0]
     rel0 = f"raw/{p0.parent.name}/{p0.name}"
     candidate = ExtractCandidate(text="x", evidence=rel0)
+    raw_lookup = {rel0: read_raw(p0)}
     marker = Path("/data-dir-root")
     backend = FakeBackend(headless_results=[_result("body\n"), _result("revised\n")])
 
@@ -1079,6 +1223,7 @@ def test_merge_section_forwards_cwd_to_backend_headless(
         section=section,
         current_text="",
         candidates=[candidate],
+        raw_lookup=raw_lookup,
         persona=topic.schema.persona,
         knobs=topic.meta.knobs,
         revise=True,

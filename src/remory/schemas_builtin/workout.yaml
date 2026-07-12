@@ -16,6 +16,7 @@ sections:
   - id: recent_sessions
     title: Recent sessions
     description: A short log of the most recent sessions; older entries roll off.
+    supersession_notes: false
   - id: progressions
     title: Progressions
     description: How loads, reps, and movements are progressing over time.

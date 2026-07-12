@@ -19,6 +19,7 @@ write ``.bak`` files via :mod:`remory.atomic` directly.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -40,6 +41,8 @@ __all__ = [
     "StateSection",
     "body_has_heading_line",
     "is_canonical",
+    "is_supersession_note_line",
+    "prune_supersession_notes",
     "read_state",
     "render_state",
     "validate_state",
@@ -145,6 +148,75 @@ def body_has_heading_line(body: str) -> bool:
         if not in_fence and _is_section_boundary_line(line):
             return True
     return False
+
+
+# Supersession-note wire marker (ADR-0013 point 4): an unfenced line of the
+# form ``> Updated <ISO-date>: previously X; now Y. (evidence: ...)``. The
+# leading ``> Updated <ISO-date>:`` is the real contract a future ``state.md``
+# reader may parse; the capture group is the date the pruner ranks on.
+_SUPERSESSION_NOTE_RE = re.compile(r"^> Updated (\d{4}-\d{2}-\d{2}):")
+
+
+def is_supersession_note_line(line: str) -> bool:
+    """True if ``line`` is a supersession note (``> Updated <ISO-date>: ...``).
+
+    Pure single-line predicate; the single source of truth for the note
+    marker, mirroring :func:`_is_section_boundary_line`. It checks the marker
+    SHAPE only -- fence-awareness is the caller's concern (see
+    :func:`prune_supersession_notes`). A trailing newline is fine; the regex
+    is anchored at the start of the line.
+    """
+    return _SUPERSESSION_NOTE_RE.match(line) is not None
+
+
+def prune_supersession_notes(body: str, keep: int) -> tuple[str, int]:
+    """Cap ``body`` to the ``keep`` newest-dated supersession notes.
+
+    Fence-aware walk (reuses :func:`_is_fence_line`): every UNFENCED line
+    matching :data:`_SUPERSESSION_NOTE_RE` is a note (each note is a single
+    physical line, per the ADR-0013 wire contract). A ``> Updated`` line inside
+    a code fence is body, not a note, and is never touched.
+
+    If the section holds no more than ``keep`` notes, returns ``(body, 0)``
+    unchanged. Otherwise it KEEPS the ``keep`` notes with the newest parsed
+    marker date (tie-break: later document position), DROPS the rest, and
+    rebuilds the body preserving ALL non-note lines and the kept notes in their
+    ORIGINAL document order. Returns ``(new_body, dropped_count)``.
+
+    Pruning by parsed date, not document position (ADR-0013 review revision
+    #4): an LLM merge rewrites the whole body and may reorder notes, so
+    "keep the last N in document order" is fragile; the marker date is stable.
+
+    Round-trips cleanly: it only deletes whole ``\\n``-terminated note lines,
+    so :func:`render_state` / :func:`_normalise_section_body` are unaffected.
+    """
+    lines = body.splitlines(keepends=True)
+    in_fence = False
+    notes: list[tuple[int, str]] = []  # (line index, ISO date string)
+    for i, line in enumerate(lines):
+        if _is_fence_line(line):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        match = _SUPERSESSION_NOTE_RE.match(line)
+        if match is not None:
+            notes.append((i, match.group(1)))
+
+    if len(notes) <= keep:
+        return body, 0
+
+    # Rank by (date, position) descending; the first ``keep`` are retained.
+    # ISO ``YYYY-MM-DD`` sorts lexicographically == chronologically; position
+    # breaks date ties in favour of the later (newer) note.
+    ranked = sorted(notes, key=lambda pair: (pair[1], pair[0]), reverse=True)
+    keep_indices = {idx for idx, _ in ranked[:keep]}
+    note_indices = {idx for idx, _ in notes}
+    dropped = len(notes) - keep
+    kept_lines = [
+        line for i, line in enumerate(lines) if i not in note_indices or i in keep_indices
+    ]
+    return "".join(kept_lines), dropped
 
 
 def _split_body_into_sections(body: str) -> list[StateSection]:
