@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-07-12
+
 ### Added
 
 - `remory doctor` and `remory sleep` now warn when a topic's pending raw
@@ -14,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   you to consolidate before the extract step slows down or fails. `doctor`
   adds a per-topic WARN row; `sleep` prints a one-line heads-up before
   extracting and consolidates anyway.
+
 ### Fixed
 
 - `remory sleep` no longer silently blanks a section when the model
@@ -28,6 +31,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pointing at the Claude transcript on disk so your words are recoverable
   — instead of failing silently with only the absent "Captured chat as…"
   line as a cue.
+- `remory sleep` now preserves user-authored sections that aren't part
+  of the topic's schema (e.g. a hand-added `# Notes` section), carrying
+  them through verbatim at the end of `state.md` with a warning, instead
+  of dropping them (previously recoverable only from the backup).
+  Editing your `state.md` is invited by the docs; sleep no longer strips
+  sections it doesn't recognise.
 
 ## [0.2.0] - 2026-07-12
 
@@ -227,6 +236,7 @@ harness on top of Claude Code.
   misleading "unexpected error" banner. This affected pre-release
   users who ran doctor against a virgin data directory.
 
-[Unreleased]: https://github.com/jlinnenkamp/remory/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/jlinnenkamp/remory/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/jlinnenkamp/remory/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/jlinnenkamp/remory/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/jlinnenkamp/remory/releases/tag/v0.1.0
