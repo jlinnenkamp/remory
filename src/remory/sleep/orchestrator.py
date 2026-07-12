@@ -57,7 +57,15 @@ from remory import paths
 from remory.atomic import atomic_write_bytes
 from remory.backends.base import Backend, BackendError
 from remory.locking import topic_lock
-from remory.raw import RawEntry, RawStatus, list_raw, mark_status
+from remory.raw import (
+    RawEntry,
+    RawStatus,
+    format_pending_volume,
+    list_raw,
+    mark_status,
+    pending_char_count,
+    pending_is_oversized,
+)
 from remory.schema import SchemaSection
 from remory.sleep.critique import CritiqueError, write_review
 from remory.sleep.extract import ExtractError, extract
@@ -339,6 +347,27 @@ def _sleep_under_lock(
             consolidated_count=0,
             section_outcomes=(),
             notes=(),
+        )
+
+    # Oversized-pending heads-up (warning only; NOT an abort). extract sends
+    # every pending body into one LLM prompt with no ceiling; past a
+    # heuristic size the call slows or fails opaquely. Warn once, then
+    # consolidate anyway. Lives here so ``--if-due`` benefits too.
+    pending_chars = pending_char_count(pending)
+    if pending_is_oversized(pending_chars):
+        _log.warning(
+            "sleep: pending volume is large; extract may be slow or fail",
+            extra={
+                "sleep_run_id": run_id,
+                "topic": topic_dir.name,
+                "stage": "extract",
+                "pending_count": len(pending),
+                "pending_chars": pending_chars,
+            },
+        )
+        _emit(
+            f"Heads-up: {format_pending_volume(len(pending), pending_chars)} is a lot "
+            f"— extract may be slow or fail. Consolidating anyway…"
         )
 
     # Step 3: extract.

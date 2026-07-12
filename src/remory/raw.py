@@ -27,7 +27,7 @@ acquire the lock at all), not a defence against concurrent release.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -41,17 +41,63 @@ from remory.atomic import atomic_write_text
 from remory.locking import is_locked
 
 __all__ = [
+    "PENDING_CHARS_WARN_THRESHOLD",
     "RawEntry",
     "RawFrontmatter",
     "RawParseError",
     "RawSource",
     "RawStatus",
     "RawWriteError",
+    "format_pending_volume",
     "list_raw",
     "mark_status",
+    "pending_char_count",
+    "pending_is_oversized",
     "read_raw",
     "write_raw",
 ]
+
+
+# ---------------------------------------------------------------------------
+# Pending-volume heuristics
+# ---------------------------------------------------------------------------
+#
+# ``extract`` sends the bodies of all pending raw entries into a single LLM
+# prompt with no ceiling. Past a heuristic total size, that call slows down
+# or fails opaquely (timeout / garbage output), and because sleep is
+# all-or-nothing the topic gets stuck. The metric that drives prompt size is
+# the total character count of pending bodies, not the entry count. These
+# helpers let ``remory doctor`` and the ``remory sleep`` preamble warn before
+# the user hits that cliff. The 0.2.1 behaviour is a heads-up only; batching
+# the extract call is deferred.
+
+# Heuristic ceiling on the total character size of pending bodies
+# (~50k tokens). Read via the module (``raw.PENDING_CHARS_WARN_THRESHOLD``)
+# so tests can monkeypatch it; :func:`pending_is_oversized` resolves it at
+# call time.
+PENDING_CHARS_WARN_THRESHOLD = 200_000
+
+
+def pending_char_count(entries: Sequence[RawEntry]) -> int:
+    """Total character count of the bodies of ``entries``."""
+    return sum(len(e.body) for e in entries)
+
+
+def pending_is_oversized(chars: int) -> bool:
+    """Whether ``chars`` exceeds :data:`PENDING_CHARS_WARN_THRESHOLD`."""
+    return chars > PENDING_CHARS_WARN_THRESHOLD
+
+
+def format_pending_volume(count: int, chars: int) -> str:
+    """Human fragment shared by the doctor and sleep surfaces.
+
+    Renders as ``"{count} pending {entry|entries} ({size})"`` where the
+    size is ``"~{chars // 1000}k chars"`` when ``chars >= 1000`` and
+    ``"{chars} chars"`` otherwise.
+    """
+    noun = "entry" if count == 1 else "entries"
+    size = f"~{chars // 1000}k chars" if chars >= 1000 else f"{chars} chars"
+    return f"{count} pending {noun} ({size})"
 
 
 class RawStatus(StrEnum):

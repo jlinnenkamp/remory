@@ -56,7 +56,13 @@ from remory.claude_assets import _detect_version_any  # pyright: ignore[reportPr
 from remory.config import ConfigError
 from remory.data_templates import iter_template_relpaths, read_template_bytes
 from remory.locking import is_locked
-from remory.raw import RawStatus, list_raw
+from remory.raw import (
+    RawStatus,
+    format_pending_volume,
+    list_raw,
+    pending_char_count,
+    pending_is_oversized,
+)
 from remory.schema import SchemaError
 from remory.state import (
     StateParseError,
@@ -432,9 +438,29 @@ def _check_topic(topic_dir: Path, *, strict: bool) -> list[CheckResult]:
             ),
         )
 
+    # Pending raw entries: listed once and reused for the oversized-volume
+    # check and the orphan check below (do not list twice).
+    pending_entries = list_raw(topic_dir, status=RawStatus.PENDING)
+
+    # Oversized pending volume: extract sends all pending bodies into one
+    # LLM prompt with no ceiling; past a heuristic size the call slows or
+    # fails opaquely. Nudge the user to consolidate before that cliff.
+    pending_chars = pending_char_count(pending_entries)
+    if pending_is_oversized(pending_chars):
+        rows.append(
+            CheckResult(
+                id=f"topic:{name}/pending_oversized",
+                status=CheckStatus.WARN,
+                label=label,
+                detail=(
+                    f"{format_pending_volume(len(pending_entries), pending_chars)}; "
+                    f"run 'remory sleep {name}' before extract slows or fails."
+                ),
+            ),
+        )
+
     # Pending orphan: pending raw with created < meta.last_consolidated.
     if topic.meta.last_consolidated is not None:
-        pending_entries = list_raw(topic_dir, status=RawStatus.PENDING)
         orphans = [
             e for e in pending_entries if e.frontmatter.created < topic.meta.last_consolidated
         ]
