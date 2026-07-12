@@ -185,6 +185,85 @@ newline.
 """
 
 
+_EXPECTED_MERGE_STRICTER = """\
+You are updating one section of state.md. You can see ONLY this section.
+Other sections are intentionally hidden from you so your update cannot
+drift into them.
+
+Persona (adopt this voice):
+
+You are a thoughtful career coach. You help the user articulate what
+they actually want from work, surface contradictions kindly, and
+refuse to be flattered into agreement.
+
+
+Tone: warm. Strictness: balanced.
+
+Section: "Skills and strengths" (id: skills_and_strengths).
+Section description: What the user is genuinely good at and what they enjoy doing.
+
+Current section text (may be empty):
+
+<<<CURRENT
+Existing prose about skills.
+CURRENT>>>
+
+Candidate updates extracted from recent raw entries, with evidence paths:
+
+- Strong preference for solo deep-focus work  (evidence: raw/2026/2026-05-09-0930.md)
+
+Rewrite the section. Integrate the candidate updates into the prose. Keep
+existing material that remains accurate. Drop or correct material that the
+new evidence contradicts. Address the user in second person. Do NOT include
+the section heading -- output only the body of this section, ending with a
+single newline.
+
+IMPORTANT: your previous attempt was empty, OR contained a Markdown heading
+line (a line starting with `# `). Output the FULL rewritten section body -- the
+accurate existing material plus the integrated candidate updates -- as prose
+(or a bulleted list where that fits). Do not put any heading line (a line
+starting with `# `) anywhere in the body -- the caller renders the section
+heading. No commentary, no apology. Only the section body, ending with a single
+newline.
+"""
+
+
+_EXPECTED_MERGE_REVISE_STRICTER = """\
+You just produced a draft for the section "Skills and strengths". Now revise
+it. Check for:
+
+- consistency with the requested tone (warm) and strictness
+  (balanced)
+- claims you cannot support from the candidate evidence
+- prose that drifts into other sections (you saw only this section's
+  description: What the user is genuinely good at and what they enjoy doing.)
+- redundancy with the original section text
+
+Original section text:
+
+<<<CURRENT
+Existing prose about skills.
+CURRENT>>>
+
+Your draft:
+
+<<<DRAFT
+draft body
+DRAFT>>>
+
+Output a revised body for this section only. No heading. End with a single
+newline.
+
+IMPORTANT: your previous revised output was empty, OR contained a Markdown
+heading line (a line starting with `# `). Re-output the FULL revised section
+body -- the accurate existing material plus the integrated candidate updates --
+as prose (or a bulleted list where that fits). Do not put any heading line (a
+line starting with `# `) anywhere in the body -- the caller renders the section
+heading. No commentary, no apology. Only the section body, ending with a single
+newline.
+"""
+
+
 _EXPECTED_CRITIQUE = """\
 You are reviewing the freshly consolidated state.md for the topic
 "job-profile". Persona (background only, do not adopt as voice):
@@ -230,9 +309,32 @@ def test_merge_prompt_snapshot_matches_golden() -> None:
     assert rendered == _EXPECTED_MERGE
 
 
+def test_merge_prompt_stricter_false_matches_non_stricter_golden() -> None:
+    """The ``{% if stricter %}`` block renders nothing for ``stricter=False``."""
+    assert render_merge_prompt(_merge_ctx(), stricter=False) == _EXPECTED_MERGE
+
+
+def test_merge_prompt_stricter_snapshot_matches_golden() -> None:
+    rendered = render_merge_prompt(_merge_ctx(), stricter=True)
+    assert rendered == _EXPECTED_MERGE_STRICTER
+    assert "your previous attempt was empty, OR contained a Markdown heading" in rendered
+
+
 def test_merge_revise_prompt_snapshot_matches_golden() -> None:
     rendered = render_merge_revise_prompt(_merge_ctx(), draft="draft body")
     assert rendered == _EXPECTED_MERGE_REVISE
+
+
+def test_merge_revise_prompt_stricter_false_matches_non_stricter_golden() -> None:
+    """The ``{% if stricter %}`` block renders nothing for ``stricter=False``."""
+    rendered = render_merge_revise_prompt(_merge_ctx(), draft="draft body", stricter=False)
+    assert rendered == _EXPECTED_MERGE_REVISE
+
+
+def test_merge_revise_prompt_stricter_snapshot_matches_golden() -> None:
+    rendered = render_merge_revise_prompt(_merge_ctx(), draft="draft body", stricter=True)
+    assert rendered == _EXPECTED_MERGE_REVISE_STRICTER
+    assert "your previous revised output was empty, OR contained a Markdown" in rendered
 
 
 def test_critique_prompt_snapshot_matches_golden() -> None:

@@ -38,6 +38,7 @@ __all__ = [
     "StateParseError",
     "StateSchemaMismatchError",
     "StateSection",
+    "body_has_heading_line",
     "is_canonical",
     "read_state",
     "render_state",
@@ -115,6 +116,37 @@ def _is_fence_line(line: str) -> bool:
     return stripped.startswith("~~~")
 
 
+def _is_section_boundary_line(line: str) -> bool:
+    """True if an *unfenced* ``line`` is a top-level section-heading boundary.
+
+    This is the single source of truth for the boundary rule. Both
+    :func:`_split_body_into_sections` and :func:`body_has_heading_line`
+    call it so they cannot drift. The rule requires the trailing space:
+    a bare ``"#"`` or ``"#foo"`` is body, not a boundary.
+    """
+    return line.startswith("# ")
+
+
+def body_has_heading_line(body: str) -> bool:
+    """True if any body line would be read as a section-heading boundary.
+
+    This is the exact invariant :func:`_split_body_into_sections` imposes on
+    section bodies: an unfenced line starting with ``"# "`` is a section
+    boundary. A body containing one will be re-split into phantom sections on
+    the next :func:`read_state`, so no writer may emit one. Fence-aware: a
+    ``"# ..."`` line inside a ``` / ~~~ code fence is body, not a heading
+    (same as the parser).
+    """
+    in_fence = False
+    for line in body.splitlines():
+        if _is_fence_line(line):
+            in_fence = not in_fence
+            continue
+        if not in_fence and _is_section_boundary_line(line):
+            return True
+    return False
+
+
 def _split_body_into_sections(body: str) -> list[StateSection]:
     """Walk the body line-by-line, splitting on top-level ``# Title`` headings.
 
@@ -141,7 +173,7 @@ def _split_body_into_sections(body: str) -> list[StateSection]:
                 current[1].append(line)
             continue
 
-        if not in_fence and line.startswith("# "):
+        if not in_fence and _is_section_boundary_line(line):
             # New heading. Title is everything after ``# `` up to the line
             # ending. We strip the trailing newline only --- whitespace inside
             # the title is preserved.
