@@ -28,7 +28,7 @@ The four scalar top-level fields are `name`, `version`, `description`, and `pers
 
 ## Sections
 
-The `sections:` field is a list of section definitions, in the order they will appear in `state.md`. Each section has four fields: three required (`id`, `title`, `description`) and one optional (`append_only`).
+The `sections:` field is a list of section definitions, in the order they will appear in `state.md`. Each section has five fields: three required (`id`, `title`, `description`) and two optional (`append_only`, `supersession_notes`).
 
 **`id`** is the section's stable identifier. The extractor uses it as a JSON key when routing candidate updates; the merger looks the section up by id; `state.md`'s rendered structure is by `title`, but the wiring under the hood is by id. Use `snake_case`. Renaming an id is a breaking change: the rendered `state.md` headings change, and an older `meta.yaml` referring to the old id is now stale. Adding a new section is non-breaking — sleep creates it on the next run with empty content.
 
@@ -37,6 +37,8 @@ The `sections:` field is a list of section definitions, in the order they will a
 **`description`** is documentation for the section, intended for both the model (it appears in the merger's prompt as context for what the section is supposed to contain) and the next human to read the schema file. Be specific. "What the user is genuinely good at and what they enjoy doing" tells the merger what belongs in `skills_and_strengths`; "Skills" does not.
 
 **`append_only`** defaults to `false`. When set to `true`, the merger is bypassed for that section: raw text is appended verbatim with a date stamp, no LLM rewrite. Use this for evidence-log style sections where the point is uncritical accumulation of dated entries — the `evidence_log` in the built-in `job-profile.yaml` is the canonical example. Setting `append_only: true` on a section the model is expected to rewrite is a footgun (see "Common pitfalls" below).
+
+**`supersession_notes`** defaults to `true`. When new evidence overrides an earlier statement in the section, the merger updates the section to the new position *and* appends a dated one-line note recording the change (`> Updated <date>: previously X; now Y. (evidence: ...)`), so a change of mind stays visible in `state.md` instead of silently overwriting the old fact (see [ADR-0013](./adr/0013-supersession-notes.md)). Notes are capped at the five most recent per section, pruned mechanically by the harness. Set `supersession_notes: false` for rolling-log sections whose whole point is churn — where an entry superseding an older one is the designed behaviour, not signal worth noting. The built-in `workout.yaml`'s `recent_sessions` (older sessions roll off) is the canonical opt-out. This flag is ignored on `append_only` sections, which are never merged.
 
 Section order in the YAML is the rendered order in `state.md`. Reordering sections in the schema reorders them in the rendered output on the next sleep.
 
@@ -82,7 +84,7 @@ The schema-format `version:` field is the wire-format version of the schema YAML
 
 Inside a schema, changes are either breaking or non-breaking with respect to the topic's existing on-disk state:
 
-- **Non-breaking.** Adding a new section. Changing a section's `title` or `description`. Adding a new `wizard_question`. Changing `defaults` for a knob (existing topics keep their `meta.yaml` values; new topics get the new defaults). Changing `default_depth` or `trigger_threshold` (takes effect on the next sleep).
+- **Non-breaking.** Adding a new section. Changing a section's `title` or `description`. Toggling a section's `supersession_notes` flag (takes effect on the next sleep). Adding a new `wizard_question`. Changing `defaults` for a knob (existing topics keep their `meta.yaml` values; new topics get the new defaults). Changing `default_depth` or `trigger_threshold` (takes effect on the next sleep).
 - **Breaking.** Renaming an existing section's `id`. Removing a section. Changing a section's `append_only` flag from `false` to `true` (the merger will refuse to touch the section, and existing prose accumulates uncritically thereafter) or from `true` to `false` (the merger now sees an append-log as its starting state). Renaming a knob or removing a knob value.
 
 A breaking change in a built-in schema is a Remory release-notes item with a migration plan; a breaking change in a user schema is the user's own problem, but `remory doctor` will at least surface the mismatch between the schema and the existing `meta.yaml` / `state.md`.

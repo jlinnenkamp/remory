@@ -26,6 +26,19 @@ Single-backup-pre-merge rule (T1):
     the pre-sleep state. Do not introduce a second post-merge backup --
     recovery semantics break if there are two candidates to restore from.
 
+Supersession-note retention (ADR-0013 point 6):
+    After the merge loop and before render, every non-append_only section that
+    opts in (``supersession_notes is True``) is passed through
+    :func:`~remory.state.prune_supersession_notes` with cap
+    :data:`NOTE_CAP_PER_SECTION`. This runs for EVERY such section, including
+    ``skipped_no_candidates`` ones whose text was carried through unchanged --
+    so the cap is a true invariant, not a merge side effect. Consequence: the
+    old "a section with no candidates comes out byte-identical" property is
+    narrowed to "byte-identical UNLESS it already holds more than
+    ``NOTE_CAP_PER_SECTION`` supersession notes," in which case the oldest are
+    dropped. Pruning is mechanical (same discipline as ADR-0005 backups): it
+    debug-logs, never flips status, never adds a ``notes`` entry.
+
 lock_timeout semantic (T2):
     ``lock_timeout=0.0`` is non-blocking acquire -- raises
     :class:`~remory.locking.LockBusyError` immediately if another sleep
@@ -81,6 +94,7 @@ from remory.state import (
     StateFrontmatter,
     StateParseError,
     StateSection,
+    prune_supersession_notes,
     read_state,
     render_state,
     write_state,
@@ -97,6 +111,14 @@ __all__ = [
 
 
 _log = logging.getLogger("remory.sleep.orchestrator")
+
+
+# Max supersession notes (``> Updated <date>:`` lines) kept per section, after
+# merge and before render. Mechanical count-cap retention (ADR-0013 point 6;
+# same discipline as ADR-0005 backup retention): the harness, not the model,
+# decides when an old note ages out. Routine -- pruning debug-logs only, never
+# flips status or adds a ``notes`` entry.
+NOTE_CAP_PER_SECTION = 5
 
 
 # ---------------------------------------------------------------------------
@@ -265,6 +287,7 @@ def sleep(
     dry_run: bool = False,
     lock_timeout: float = 0.0,
     progress: Callable[[str], None] | None = None,
+    claude_cwd: Path | None = None,
 ) -> SleepResult:
     """Run the sleep pipeline for ``topic_dir``.
 
@@ -277,7 +300,12 @@ def sleep(
        Skip if ``state.md`` absent (D7).
     5. Walk schema sections in order, building new ``StateDoc``:
        append_only -> mechanical merge; non-append_only with candidates ->
-       LLM merge; no candidates -> leave existing section text unchanged.
+       LLM merge; no candidates -> leave existing section text unchanged
+       (subject to supersession-note retention, see below).
+    5a. Prune supersession notes: cap each opted-in non-append_only section at
+       :data:`NOTE_CAP_PER_SECTION` newest-dated ``> Updated`` notes. Runs for
+       no-candidate sections too, so a section with zero candidates is
+       byte-identical only if it holds no more than the cap.
     6. If ``merge_and_critique`` and not ``dry_run``: render proposed
        ``state.md`` text and call ``write_review``. Failure is non-fatal.
     7. Dry-run: build :class:`SleepResult` with proposed text in ``notes``,
@@ -310,6 +338,14 @@ def sleep(
     boundary: extract start, per-section merge/append start, critique
     start. ``None`` (the default) disables progress output — tests
     pass ``None``; the CLI provides a stderr-writing callback.
+
+    ``claude_cwd`` is the working directory for the extract/merge/critique
+    headless ``claude`` calls. The CLI passes the data-dir root so
+    ``claude`` discovers the Remory subagents at ``<data_dir>/.claude/
+    agents/`` regardless of where ``remory sleep`` was launched from, and
+    so these internal one-shot calls are never captured as raw entries.
+    ``None`` (the default, used by tests/direct callers) leaves the
+    subprocess cwd unset (today's behaviour).
     """
     run_started_at = datetime.now(UTC)
     run_id = _format_run_id(run_started_at)
@@ -327,6 +363,7 @@ def sleep(
             run_started_at=run_started_at,
             state_path=state_path,
             progress=progress,
+            claude_cwd=claude_cwd,
         )
 
 
@@ -339,6 +376,7 @@ def _sleep_under_lock(
     run_started_at: datetime,
     state_path: Path,
     progress: Callable[[str], None] | None,
+    claude_cwd: Path | None,
 ) -> SleepResult:
     """Step 2 onward. Caller must hold the topic lock."""
 
@@ -414,7 +452,13 @@ def _sleep_under_lock(
         f"{'entry' if len(pending) == 1 else 'entries'}..."
     )
     try:
-        extract_result = extract(backend=backend, topic=topic, pending=pending, progress=_emit)
+        extract_result = extract(
+            backend=backend,
+            topic=topic,
+            pending=pending,
+            progress=_emit,
+            cwd=claude_cwd,
+        )
     except ExtractError as exc:
         _log.error("sleep: extract failed", extra=extract_extra)
         raise SleepError(
@@ -583,9 +627,11 @@ def _sleep_under_lock(
                 section=section,
                 current_text=current,
                 candidates=list(candidates),
+                raw_lookup=raw_lookup,
                 persona=persona,
                 knobs=knobs,
                 revise=revise,
+                cwd=claude_cwd,
             )
         except (BackendError, MergeError) as exc:
             _log.error(
@@ -608,6 +654,34 @@ def _sleep_under_lock(
                 action="llm_merge",
             )
         )
+
+    # Supersession-note retention (ADR-0013 point 6). Mechanical count-cap:
+    # keep the NOTE_CAP_PER_SECTION newest-dated ``> Updated <date>:`` notes
+    # per non-append_only section that opts in, dropping older ones. Runs for
+    # EVERY such section -- including skipped_no_candidates ones carrying their
+    # text unchanged -- so the cap is a true invariant. Routine: debug-log
+    # only, no ``notes`` entry, no status flip.
+    for section in schema_sections:
+        if section.append_only or not section.supersession_notes:
+            continue
+        pruned_body, dropped = prune_supersession_notes(
+            new_bodies[section.id], NOTE_CAP_PER_SECTION
+        )
+        if dropped:
+            new_bodies[section.id] = pruned_body
+            _log.debug(
+                "sleep: pruned %d supersession note(s) from section %s (cap %d)",
+                dropped,
+                section.id,
+                NOTE_CAP_PER_SECTION,
+                extra={
+                    "sleep_run_id": run_id,
+                    "topic": topic_dir.name,
+                    "stage": "merge",
+                    "section_id": section.id,
+                    "notes_dropped": dropped,
+                },
+            )
 
     # Build the proposed StateDoc -- frontmatter takes accumulated count plus
     # this run's N. If state.md was absent the prior count is 0.
@@ -645,6 +719,7 @@ def _sleep_under_lock(
                 topic=topic,
                 state_md_text=proposed_text,
                 review_path=review_path_candidate,
+                cwd=claude_cwd,
             )
         except CritiqueError as exc:
             _log.warning(

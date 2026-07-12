@@ -17,23 +17,22 @@ the template never sees them. Do not add an "all_sections" field to
 regression test exists to catch that.
 
 Import direction: this module is imported by :mod:`remory.sleep.extract`,
-:mod:`remory.sleep.merge`, and :mod:`remory.sleep.critique`. To avoid a
-cycle, :class:`ExtractCandidate` is referenced via ``TYPE_CHECKING`` only.
+:mod:`remory.sleep.merge`, and :mod:`remory.sleep.critique`. The merge
+template consumes candidates via the local :class:`MergeCandidateView`
+(text + evidence path + evidence date), so this module has no dependency
+on :class:`~remory.sleep.extract.ExtractCandidate`; the caller
+(:func:`~remory.sleep.merge.merge_section`) builds the views.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
 
 from jinja2 import Environment, StrictUndefined
 
 from remory.raw import RawEntry
 from remory.schema import Schema, SchemaSection
 from remory.topic import Knobs
-
-if TYPE_CHECKING:
-    from remory.sleep.extract import ExtractCandidate
 
 __all__ = [
     "CRITIQUE_TEMPLATE",
@@ -42,6 +41,7 @@ __all__ = [
     "MERGE_TEMPLATE",
     "CritiqueContext",
     "ExtractContext",
+    "MergeCandidateView",
     "MergeContext",
     "RawForExtract",
     "build_raw_views",
@@ -137,7 +137,7 @@ CURRENT>>>
 Candidate updates extracted from recent raw entries, with evidence paths:
 
 {% for candidate in candidates %}
-- {{ candidate.text }}  (evidence: {{ candidate.evidence }})
+- {{ candidate.text }}  (evidence: {{ candidate.evidence }}, dated {{ candidate.date_iso }})
 {% endfor %}
 
 Rewrite the section. Integrate the candidate updates into the prose. Keep
@@ -145,6 +145,23 @@ existing material that remains accurate. Drop or correct material that the
 new evidence contradicts. Address the user in second person. Do NOT include
 the section heading -- output only the body of this section, ending with a
 single newline.
+{% if section.supersession_notes %}
+
+When a candidate update contradicts something already in this section, update
+the section to the new position AND append, at the very END of the section, a
+note recording the change. Write the note on ONE physical line (do not wrap
+it) in exactly this form:
+
+> Updated <date>: previously <old, brief>; now <new, brief>. (evidence: <path>)
+
+Use that candidate's `dated` value as <date> and its evidence path as <path>.
+Keep it warm and factual -- frame it as "you refined your thinking," never
+"you contradicted yourself." Write no note when nothing was superseded.
+
+Preserve every existing `> Updated <date>:` line in the current section
+verbatim -- never rewrite, merge, reorder, or delete them; the harness
+manages their retention.
+{% endif %}
 {% if stricter %}
 
 IMPORTANT: your previous attempt was empty, OR contained a Markdown heading
@@ -167,7 +184,9 @@ it. Check for:
 - claims you cannot support from the candidate evidence
 - prose that drifts into other sections (you saw only this section's
   description: {{ section.description }})
-- redundancy with the original section text
+- redundancy with the original section text (but NEVER treat a
+  `> Updated <date>:` supersession note as redundant -- preserve those lines
+  verbatim)
 
 Original section text:
 
@@ -247,6 +266,24 @@ class ExtractContext:
 
 
 @dataclass(frozen=True)
+class MergeCandidateView:
+    """Per-candidate view passed to the merge template.
+
+    Carries the candidate ``text``, its ``evidence`` path, and the resolved
+    ``date_iso`` (``YYYY-MM-DD``) of the evidence raw entry. The date lets the
+    merger author a supersession note dated to when the change actually
+    happened (the evidence date), not the sleep-run date -- see ADR-0013. The
+    caller (:func:`~remory.sleep.merge.merge_section`) resolves the date via
+    the same ``raw_lookup`` chain :func:`~remory.sleep.merge.append_only_merge`
+    uses, so an unknown evidence path fails before the prompt is rendered.
+    """
+
+    text: str
+    evidence: str
+    date_iso: str
+
+
+@dataclass(frozen=True)
 class MergeContext:
     """Section-isolation seam.
 
@@ -258,7 +295,7 @@ class MergeContext:
 
     section: SchemaSection
     current_section_text: str
-    candidates: tuple[ExtractCandidate, ...]
+    candidates: tuple[MergeCandidateView, ...]
     persona: str
     knobs: Knobs
 

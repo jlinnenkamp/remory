@@ -20,10 +20,10 @@ import pytest
 from jinja2 import UndefinedError
 
 from remory.schema import Schema, SchemaSection, load_builtin
-from remory.sleep.extract import ExtractCandidate
 from remory.sleep.prompts import (
     CritiqueContext,
     ExtractContext,
+    MergeCandidateView,
     MergeContext,
     RawForExtract,
     render_critique_prompt,
@@ -55,16 +55,31 @@ def _skills_section() -> SchemaSection:
     return _job_profile().sections[0]
 
 
+def _merge_candidate() -> MergeCandidateView:
+    return MergeCandidateView(
+        text="Strong preference for solo deep-focus work",
+        evidence="raw/2026/2026-05-09-0930.md",
+        date_iso="2026-05-09",
+    )
+
+
 def _merge_ctx() -> MergeContext:
     return MergeContext(
         section=_skills_section(),
         current_section_text="Existing prose about skills.",
-        candidates=(
-            ExtractCandidate(
-                text="Strong preference for solo deep-focus work",
-                evidence="raw/2026/2026-05-09-0930.md",
-            ),
-        ),
+        candidates=(_merge_candidate(),),
+        persona=_job_profile().persona,
+        knobs=_KNOBS,
+    )
+
+
+def _merge_ctx_notes_off() -> MergeContext:
+    """A merge context whose section opts OUT of supersession notes."""
+    section = _skills_section().model_copy(update={"supersession_notes": False})
+    return MergeContext(
+        section=section,
+        current_section_text="Existing prose about skills.",
+        candidates=(_merge_candidate(),),
         persona=_job_profile().persona,
         knobs=_KNOBS,
     )
@@ -147,7 +162,57 @@ CURRENT>>>
 
 Candidate updates extracted from recent raw entries, with evidence paths:
 
-- Strong preference for solo deep-focus work  (evidence: raw/2026/2026-05-09-0930.md)
+- Strong preference for solo deep-focus work  (evidence: raw/2026/2026-05-09-0930.md, dated 2026-05-09)
+
+Rewrite the section. Integrate the candidate updates into the prose. Keep
+existing material that remains accurate. Drop or correct material that the
+new evidence contradicts. Address the user in second person. Do NOT include
+the section heading -- output only the body of this section, ending with a
+single newline.
+
+When a candidate update contradicts something already in this section, update
+the section to the new position AND append, at the very END of the section, a
+note recording the change. Write the note on ONE physical line (do not wrap
+it) in exactly this form:
+
+> Updated <date>: previously <old, brief>; now <new, brief>. (evidence: <path>)
+
+Use that candidate's `dated` value as <date> and its evidence path as <path>.
+Keep it warm and factual -- frame it as "you refined your thinking," never
+"you contradicted yourself." Write no note when nothing was superseded.
+
+Preserve every existing `> Updated <date>:` line in the current section
+verbatim -- never rewrite, merge, reorder, or delete them; the harness
+manages their retention.
+"""
+
+
+_EXPECTED_MERGE_NOTES_OFF = """\
+You are updating one section of state.md. You can see ONLY this section.
+Other sections are intentionally hidden from you so your update cannot
+drift into them.
+
+Persona (adopt this voice):
+
+You are a thoughtful career coach. You help the user articulate what
+they actually want from work, surface contradictions kindly, and
+refuse to be flattered into agreement.
+
+
+Tone: warm. Strictness: balanced.
+
+Section: "Skills and strengths" (id: skills_and_strengths).
+Section description: What the user is genuinely good at and what they enjoy doing.
+
+Current section text (may be empty):
+
+<<<CURRENT
+Existing prose about skills.
+CURRENT>>>
+
+Candidate updates extracted from recent raw entries, with evidence paths:
+
+- Strong preference for solo deep-focus work  (evidence: raw/2026/2026-05-09-0930.md, dated 2026-05-09)
 
 Rewrite the section. Integrate the candidate updates into the prose. Keep
 existing material that remains accurate. Drop or correct material that the
@@ -166,7 +231,9 @@ it. Check for:
 - claims you cannot support from the candidate evidence
 - prose that drifts into other sections (you saw only this section's
   description: What the user is genuinely good at and what they enjoy doing.)
-- redundancy with the original section text
+- redundancy with the original section text (but NEVER treat a
+  `> Updated <date>:` supersession note as redundant -- preserve those lines
+  verbatim)
 
 Original section text:
 
@@ -210,13 +277,28 @@ CURRENT>>>
 
 Candidate updates extracted from recent raw entries, with evidence paths:
 
-- Strong preference for solo deep-focus work  (evidence: raw/2026/2026-05-09-0930.md)
+- Strong preference for solo deep-focus work  (evidence: raw/2026/2026-05-09-0930.md, dated 2026-05-09)
 
 Rewrite the section. Integrate the candidate updates into the prose. Keep
 existing material that remains accurate. Drop or correct material that the
 new evidence contradicts. Address the user in second person. Do NOT include
 the section heading -- output only the body of this section, ending with a
 single newline.
+
+When a candidate update contradicts something already in this section, update
+the section to the new position AND append, at the very END of the section, a
+note recording the change. Write the note on ONE physical line (do not wrap
+it) in exactly this form:
+
+> Updated <date>: previously <old, brief>; now <new, brief>. (evidence: <path>)
+
+Use that candidate's `dated` value as <date> and its evidence path as <path>.
+Keep it warm and factual -- frame it as "you refined your thinking," never
+"you contradicted yourself." Write no note when nothing was superseded.
+
+Preserve every existing `> Updated <date>:` line in the current section
+verbatim -- never rewrite, merge, reorder, or delete them; the harness
+manages their retention.
 
 IMPORTANT: your previous attempt was empty, OR contained a Markdown heading
 line (a line starting with `# `). Output the FULL rewritten section body -- the
@@ -237,7 +319,9 @@ it. Check for:
 - claims you cannot support from the candidate evidence
 - prose that drifts into other sections (you saw only this section's
   description: What the user is genuinely good at and what they enjoy doing.)
-- redundancy with the original section text
+- redundancy with the original section text (but NEVER treat a
+  `> Updated <date>:` supersession note as redundant -- preserve those lines
+  verbatim)
 
 Original section text:
 
@@ -314,6 +398,26 @@ def test_merge_prompt_stricter_false_matches_non_stricter_golden() -> None:
     assert render_merge_prompt(_merge_ctx(), stricter=False) == _EXPECTED_MERGE
 
 
+def test_merge_prompt_notes_on_contains_supersession_and_preserve_instructions() -> None:
+    """With ``supersession_notes`` true the merge prompt teaches BOTH the note
+    format and the preserve-existing-notes clause (ADR-0013 review revision #3)."""
+    rendered = render_merge_prompt(_merge_ctx())
+    assert "> Updated <date>: previously <old, brief>; now <new, brief>." in rendered
+    assert "you refined your thinking" in rendered
+    assert "you contradicted yourself" in rendered
+    assert "Preserve every existing `> Updated <date>:` line" in rendered
+
+
+def test_merge_prompt_notes_off_omits_supersession_block_matches_golden() -> None:
+    """A section that opts out of supersession notes renders no note block."""
+    rendered = render_merge_prompt(_merge_ctx_notes_off())
+    assert rendered == _EXPECTED_MERGE_NOTES_OFF
+    assert "> Updated <date>:" not in rendered
+    assert "you refined your thinking" not in rendered
+    # The dated evidence line is still present regardless of the flag.
+    assert "dated 2026-05-09" in rendered
+
+
 def test_merge_prompt_stricter_snapshot_matches_golden() -> None:
     rendered = render_merge_prompt(_merge_ctx(), stricter=True)
     assert rendered == _EXPECTED_MERGE_STRICTER
@@ -364,7 +468,9 @@ def test_render_merge_prompt_isolates_section() -> None:
     skills = next(s for s in schema.sections if s.id == "skills_and_strengths")
     constraints = next(s for s in schema.sections if s.id == "hard_constraints")
 
-    candidate = ExtractCandidate(text="text", evidence="raw/2026/2026-05-09-0930.md")
+    candidate = MergeCandidateView(
+        text="text", evidence="raw/2026/2026-05-09-0930.md", date_iso="2026-05-09"
+    )
 
     mc_skills = MergeContext(
         section=skills,

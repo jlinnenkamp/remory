@@ -69,6 +69,31 @@ def _lookup(entries: list[RawEntry]) -> dict[str, RawEntry]:
     return out
 
 
+def _merge_lookup(
+    evidence: str = "raw/2026/2026-05-09-0930.md",
+    *,
+    created: datetime | None = None,
+) -> dict[str, RawEntry]:
+    """Build a ``raw_lookup`` for ``merge_section`` resolving ``evidence``.
+
+    The synthetic path is shaped so ``raw/<parent>/<name>`` == ``evidence``.
+    No file is written: ``merge_section`` only reads ``frontmatter.created`` to
+    date the supersession note (:class:`MergeCandidateView`).
+    """
+    _, year, name = evidence.split("/")
+    entry = RawEntry(
+        path=Path("/topic/raw") / year / name,
+        frontmatter=RawFrontmatter(
+            created=created or datetime(2026, 5, 9, 9, 30, tzinfo=UTC),
+            source=RawSource.CHAT,
+            status=RawStatus.PENDING,
+            session_id="s",
+        ),
+        body="b",
+    )
+    return {evidence: entry}
+
+
 # ---------------------------------------------------------------------------
 # _degenerate_reason
 # ---------------------------------------------------------------------------
@@ -134,6 +159,7 @@ def test_merge_section_passes_only_one_section_text_to_backend() -> None:
         section=section,
         current_text="OLD_BODY_MARKER",
         candidates=[candidate],
+        raw_lookup=_merge_lookup(),
         persona="P",
         knobs=_KNOBS,
         revise=False,
@@ -164,6 +190,7 @@ def test_merge_section_revise_invokes_backend_twice() -> None:
         section=section,
         current_text="",
         candidates=[candidate],
+        raw_lookup=_merge_lookup(),
         persona="P",
         knobs=_KNOBS,
         revise=True,
@@ -184,6 +211,7 @@ def test_merge_section_no_candidates_precondition_violated_raises() -> None:
             section=_skills_section(),
             current_text="",
             candidates=[],
+            raw_lookup=_merge_lookup(),
             persona="P",
             knobs=_KNOBS,
             revise=False,
@@ -200,6 +228,7 @@ def test_merge_section_append_only_precondition_violated_raises() -> None:
             section=_evidence_log_section(),
             current_text="",
             candidates=[candidate],
+            raw_lookup=_merge_lookup(),
             persona="P",
             knobs=_KNOBS,
             revise=False,
@@ -215,6 +244,7 @@ def test_merge_section_valid_first_try_returns_unchanged_with_one_call() -> None
         section=_skills_section(),
         current_text="OLD",
         candidates=[candidate],
+        raw_lookup=_merge_lookup(),
         persona="P",
         knobs=_KNOBS,
         revise=False,
@@ -236,6 +266,7 @@ def test_merge_section_empty_first_then_valid_on_stricter_retry_returns_valid() 
         section=_skills_section(),
         current_text="OLD",
         candidates=[candidate],
+        raw_lookup=_merge_lookup(),
         persona="P",
         knobs=_KNOBS,
         revise=False,
@@ -261,6 +292,7 @@ def test_merge_section_leading_heading_first_then_valid_on_retry_returns_valid()
         section=_skills_section(),
         current_text="OLD",
         candidates=[candidate],
+        raw_lookup=_merge_lookup(),
         persona="P",
         knobs=_KNOBS,
         revise=False,
@@ -283,6 +315,7 @@ def test_merge_section_degenerate_on_both_attempts_raises_merge_error() -> None:
             section=_skills_section(),
             current_text="OLD",
             candidates=[candidate],
+            raw_lookup=_merge_lookup(),
             persona="P",
             knobs=_KNOBS,
             revise=False,
@@ -304,6 +337,7 @@ def test_merge_section_revise_empty_then_valid_returns_valid_revise_output() -> 
         section=_skills_section(),
         current_text="OLD",
         candidates=[candidate],
+        raw_lookup=_merge_lookup(),
         persona="P",
         knobs=_KNOBS,
         revise=True,
@@ -327,6 +361,7 @@ def test_merge_section_mid_body_heading_first_then_valid_on_retry_returns_valid(
         section=_skills_section(),
         current_text="OLD",
         candidates=[candidate],
+        raw_lookup=_merge_lookup(),
         persona="P",
         knobs=_KNOBS,
         revise=False,
@@ -346,6 +381,7 @@ def test_merge_section_fenced_hash_is_not_degenerate_passes_through_unchanged() 
         section=_skills_section(),
         current_text="OLD",
         candidates=[candidate],
+        raw_lookup=_merge_lookup(),
         persona="P",
         knobs=_KNOBS,
         revise=False,
@@ -371,6 +407,7 @@ def test_merge_section_revise_uses_recovered_draft_not_degenerate_first_draft() 
         section=_skills_section(),
         current_text="OLD",
         candidates=[candidate],
+        raw_lookup=_merge_lookup(),
         persona="P",
         knobs=_KNOBS,
         revise=True,
@@ -381,6 +418,113 @@ def test_merge_section_revise_uses_recovered_draft_not_degenerate_first_draft() 
     assert isinstance(revise_prompt, str)
     assert "RECOVERED_DRAFT_MARKER" in revise_prompt
     assert "DEGENERATE_DRAFT_MARKER" not in revise_prompt
+
+
+def test_merge_section_prompt_includes_candidate_evidence_date() -> None:
+    """The merge prompt renders each candidate's resolved evidence date so the
+    model can date a supersession note to when the change happened (ADR-0013)."""
+    backend = FakeBackend(headless_results=[_result("rewritten body\n")])
+    candidate = ExtractCandidate(text="x", evidence="raw/2026/2026-05-09-0930.md")
+    merge_section(
+        backend=backend,
+        section=_skills_section(),
+        current_text="OLD",
+        candidates=[candidate],
+        raw_lookup=_merge_lookup(created=datetime(2026, 5, 9, 9, 30, tzinfo=UTC)),
+        persona="P",
+        knobs=_KNOBS,
+        revise=False,
+    )
+    prompt = backend.headless_calls[0]["prompt"]
+    assert isinstance(prompt, str)
+    assert "dated 2026-05-09" in prompt
+
+
+def test_merge_section_supersession_instruction_present_when_flag_true() -> None:
+    backend = FakeBackend(headless_results=[_result("rewritten body\n")])
+    candidate = ExtractCandidate(text="x", evidence="raw/2026/2026-05-09-0930.md")
+    section = _skills_section()
+    assert section.supersession_notes is True
+    merge_section(
+        backend=backend,
+        section=section,
+        current_text="OLD",
+        candidates=[candidate],
+        raw_lookup=_merge_lookup(),
+        persona="P",
+        knobs=_KNOBS,
+        revise=False,
+    )
+    prompt = backend.headless_calls[0]["prompt"]
+    assert isinstance(prompt, str)
+    assert "> Updated <date>: previously <old, brief>; now <new, brief>." in prompt
+    assert "Preserve every existing `> Updated <date>:` line" in prompt
+
+
+def test_merge_section_supersession_instruction_absent_when_flag_false() -> None:
+    backend = FakeBackend(headless_results=[_result("rewritten body\n")])
+    candidate = ExtractCandidate(text="x", evidence="raw/2026/2026-05-09-0930.md")
+    section = _skills_section().model_copy(update={"supersession_notes": False})
+    merge_section(
+        backend=backend,
+        section=section,
+        current_text="OLD",
+        candidates=[candidate],
+        raw_lookup=_merge_lookup(),
+        persona="P",
+        knobs=_KNOBS,
+        revise=False,
+    )
+    prompt = backend.headless_calls[0]["prompt"]
+    assert isinstance(prompt, str)
+    assert "> Updated <date>:" not in prompt
+    assert "you refined your thinking" not in prompt
+    # The dated evidence line is still rendered regardless of the flag.
+    assert "dated 2026-05-09" in prompt
+
+
+def test_merge_section_body_with_supersession_note_survives_merge_unchanged() -> None:
+    """A model body carrying a ``> Updated`` note is not degenerate (it is a
+    ``>`` blockquote, not a ``# `` heading), so it passes through verbatim."""
+    body = (
+        "You lean toward a team-lead role.\n\n"
+        "> Updated 2026-05-09: previously you leaned toward autonomy; now you "
+        "lean toward a team-lead role. (evidence: raw/2026/2026-05-09-0930.md)\n"
+    )
+    backend = FakeBackend(headless_results=[_result(body)])
+    candidate = ExtractCandidate(text="x", evidence="raw/2026/2026-05-09-0930.md")
+    out = merge_section(
+        backend=backend,
+        section=_skills_section(),
+        current_text="You lean toward autonomy.\n",
+        candidates=[candidate],
+        raw_lookup=_merge_lookup(),
+        persona="P",
+        knobs=_KNOBS,
+        revise=False,
+    )
+    assert out == body
+    assert len(backend.headless_calls) == 1
+
+
+def test_merge_section_evidence_not_in_raw_lookup_raises_merge_error() -> None:
+    """Revision #5: a candidate citing evidence absent from ``raw_lookup`` (a
+    hallucinated-but-regex-valid path) aborts before any backend call, mirroring
+    append_only_merge's unknown-evidence case."""
+    backend = FakeBackend(headless_results=[_result("rewritten body\n")])
+    candidate = ExtractCandidate(text="x", evidence="raw/2026/hallucinated.md")
+    with pytest.raises(MergeError, match="unknown evidence"):
+        merge_section(
+            backend=backend,
+            section=_skills_section(),
+            current_text="OLD",
+            candidates=[candidate],
+            raw_lookup=_merge_lookup(),  # only resolves the default path
+            persona="P",
+            knobs=_KNOBS,
+            revise=False,
+        )
+    assert backend.headless_calls == []
 
 
 # ---------------------------------------------------------------------------

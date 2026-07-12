@@ -13,6 +13,7 @@ from remory.schema import (
     BUILTIN_NAMES,
     Schema,
     SchemaError,
+    SchemaSection,
     _strict_validate,
     iter_builtin,
     load_builtin,
@@ -85,6 +86,16 @@ def test_builtin_section_specifics() -> None:
         "goals",
     ]
     assert all(not s.append_only for s in workout.sections)
+    # Supersession notes: default on everywhere EXCEPT the rolling-log
+    # ``recent_sessions`` section, which opts out (ADR-0013 point 5).
+    supersession = {s.id: s.supersession_notes for s in workout.sections}
+    assert supersession == {
+        "current_plan": True,
+        "recent_sessions": False,
+        "progressions": True,
+        "notes_and_injuries": True,
+        "goals": True,
+    }
 
     coaching = load_builtin("coaching")
     assert [s.id for s in coaching.sections] == [
@@ -94,6 +105,29 @@ def test_builtin_section_specifics() -> None:
         "breakthroughs",
         "action_items",
     ]
+
+
+def test_section_supersession_notes_defaults_true() -> None:
+    """The flag is optional and defaults to on (ADR-0013 point 5)."""
+    section = SchemaSection(id="alpha", title="Alpha", description="a")
+    assert section.supersession_notes is True
+
+
+def test_job_profile_sections_default_supersession_notes_on() -> None:
+    """No job-profile section opts out; the ADR keeps coaching-style churn on."""
+    job = load_builtin("job-profile")
+    assert all(s.supersession_notes for s in job.sections)
+
+
+def test_section_unknown_key_still_rejected_by_strict_validate() -> None:
+    """Adding ``supersession_notes`` as a declared field does not loosen strict
+    validation: an unknown per-section key still raises for built-ins."""
+    data = _minimal_dict()
+    data["sections"] = [
+        {"id": "alpha", "title": "Alpha", "description": "a", "typo_flag": True},
+    ]
+    with pytest.raises(SchemaError, match=r"sections\[0\].*typo_flag"):
+        _strict_validate(data, Schema)
 
 
 def test_builtin_defaults_specifics() -> None:

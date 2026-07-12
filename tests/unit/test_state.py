@@ -19,6 +19,8 @@ from remory.state import (
     StateSchemaMismatchError,
     StateSection,
     body_has_heading_line,
+    is_supersession_note_line,
+    prune_supersession_notes,
     read_state,
     render_state,
     validate_state,
@@ -74,6 +76,149 @@ def test_body_has_heading_line_bare_hash_without_trailing_space_returns_false() 
 
 def test_body_has_heading_line_hashtag_word_without_trailing_space_returns_false() -> None:
     assert body_has_heading_line("#tag is not a boundary\n") is False
+
+
+# ---------------------------------------------------------------------------
+# is_supersession_note_line
+# ---------------------------------------------------------------------------
+
+
+def test_is_supersession_note_line_matches_marker() -> None:
+    line = "> Updated 2026-05-09: previously X; now Y. (evidence: raw/2026/x.md)\n"
+    assert is_supersession_note_line(line) is True
+
+
+def test_is_supersession_note_line_without_trailing_newline_matches() -> None:
+    assert is_supersession_note_line("> Updated 2026-05-09: previously X; now Y.") is True
+
+
+def test_is_supersession_note_line_plain_blockquote_is_not_a_note() -> None:
+    # A ``>`` line that is not the ``> Updated <date>:`` marker is untouched.
+    assert is_supersession_note_line("> just a quote\n") is False
+
+
+def test_is_supersession_note_line_requires_iso_date() -> None:
+    assert is_supersession_note_line("> Updated soon: something changed\n") is False
+
+
+def test_is_supersession_note_line_prose_returns_false() -> None:
+    assert is_supersession_note_line("You lean toward a team-lead role.\n") is False
+
+
+# ---------------------------------------------------------------------------
+# prune_supersession_notes
+# ---------------------------------------------------------------------------
+
+
+def _note(date: str, tag: str) -> str:
+    return f"> Updated {date}: previously {tag}-old; now {tag}-new. (evidence: raw/2026/{tag}.md)\n"
+
+
+def test_prune_supersession_notes_under_cap_returns_body_unchanged() -> None:
+    body = (
+        "You lean toward a team-lead role.\n\n"
+        + _note("2026-05-09", "a")
+        + _note("2026-05-10", "b")
+    )
+    new_body, dropped = prune_supersession_notes(body, keep=5)
+    assert new_body == body
+    assert dropped == 0
+
+
+def test_prune_supersession_notes_over_cap_keeps_newest_dated_drops_older() -> None:
+    # Four notes, ascending dates in document order; keep 2 -> the two newest.
+    body = (
+        "Prose.\n\n"
+        + _note("2026-01-01", "a")
+        + _note("2026-02-01", "b")
+        + _note("2026-03-01", "c")
+        + _note("2026-04-01", "d")
+    )
+    new_body, dropped = prune_supersession_notes(body, keep=2)
+    assert dropped == 2
+    # The two newest-dated notes survive; the two oldest are gone.
+    assert "2026-03-01" in new_body
+    assert "2026-04-01" in new_body
+    assert "2026-01-01" not in new_body
+    assert "2026-02-01" not in new_body
+    # Prose is preserved.
+    assert new_body.startswith("Prose.\n")
+
+
+def test_prune_supersession_notes_selects_by_date_not_document_position() -> None:
+    """Notes are stored OUT of date order (an LLM merge may reorder them). The
+    pruner keeps the newest DATES, not the last document positions -- and leaves
+    the kept notes in their original document order (revision #4)."""
+    body = (
+        _note("2026-04-01", "d")  # newest date, but FIRST in the document
+        + _note("2026-01-01", "a")
+        + _note("2026-03-01", "c")
+        + _note("2026-02-01", "b")  # oldest-but-one date, LAST in the document
+    )
+    new_body, dropped = prune_supersession_notes(body, keep=2)
+    assert dropped == 2
+    # Kept: the two newest DATES (2026-04-01, 2026-03-01), regardless of where
+    # they sit in the document.
+    assert "2026-04-01" in new_body
+    assert "2026-03-01" in new_body
+    assert "2026-01-01" not in new_body
+    assert "2026-02-01" not in new_body
+    # Kept notes stay in their ORIGINAL document order: 04-01 preceded 03-01.
+    assert new_body.index("2026-04-01") < new_body.index("2026-03-01")
+
+
+def test_prune_supersession_notes_ignores_fenced_note_lines() -> None:
+    """A ``> Updated`` line inside a code fence is body, not a note, and is
+    never counted or dropped."""
+    fenced = "```\n> Updated 2026-01-01: fenced example. (evidence: raw/2026/z.md)\n```\n"
+    body = (
+        "Prose.\n\n"
+        + fenced
+        + _note("2026-02-01", "b")
+        + _note("2026-03-01", "c")
+        + _note("2026-04-01", "d")
+    )
+    new_body, dropped = prune_supersession_notes(body, keep=2)
+    # Only the three UNFENCED notes count; keep 2 -> drop 1 (the oldest, 02-01).
+    assert dropped == 1
+    assert "2026-02-01: previously" not in new_body
+    # The fenced example survives untouched.
+    assert "> Updated 2026-01-01: fenced example." in new_body
+
+
+def test_prune_supersession_notes_leaves_non_note_blockquotes_untouched() -> None:
+    body = (
+        "> a plain quote the user wrote\n"
+        + _note("2026-01-01", "a")
+        + _note("2026-02-01", "b")
+        + _note("2026-03-01", "c")
+    )
+    new_body, dropped = prune_supersession_notes(body, keep=1)
+    assert dropped == 2
+    # The plain (non-marker) blockquote is never a note -> preserved.
+    assert "> a plain quote the user wrote" in new_body
+    # Only the newest-dated note survives.
+    assert "2026-03-01" in new_body
+    assert "2026-01-01" not in new_body
+
+
+def test_prune_supersession_notes_round_trips_through_render_read(tmp_path: Path) -> None:
+    """A pruned body composes into a canonical, re-parseable ``state.md``."""
+    body = (
+        "You lean toward a team-lead role.\n\n"
+        + _note("2026-01-01", "a")
+        + _note("2026-02-01", "b")
+        + _note("2026-03-01", "c")
+    )
+    new_body, _ = prune_supersession_notes(body, keep=1)
+    doc = StateDoc(
+        frontmatter=StateFrontmatter(schema="job-profile", schema_version=1),
+        sections=[StateSection(title="Current leaning", body=new_body)],
+    )
+    p = tmp_path / "state.md"
+    p.write_text(render_state(doc), encoding="utf-8")
+    parsed = read_state(p)
+    assert parsed.sections[0].body.rstrip("\n") == new_body.rstrip("\n")
 
 
 def test_render_state_then_read_state_byte_stable_on_canonical_input(tmp_path: Path) -> None:

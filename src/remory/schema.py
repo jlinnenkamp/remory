@@ -58,6 +58,7 @@ class SchemaSection(BaseModel):
     title: str
     description: str
     append_only: bool = False
+    supersession_notes: bool = True
 
 
 class SchemaSleepPolicy(BaseModel):
