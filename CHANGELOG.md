@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `remory doctor` and `remory sleep` now warn when a topic's pending raw
+  entries have grown large (total size past a heuristic threshold), nudging
+  you to consolidate before the extract step slows down or fails. `doctor`
+  adds a per-topic WARN row; `sleep` prints a one-line heads-up before
+  extracting and consolidates anyway.
 ### Fixed
 
 - `remory sleep` no longer silently blanks a section when the model

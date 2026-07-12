@@ -13,14 +13,18 @@ from pydantic import ValidationError
 
 from remory.locking import topic_lock
 from remory.raw import (
+    PENDING_CHARS_WARN_THRESHOLD,
     RawEntry,
     RawFrontmatter,
     RawSource,
     RawStatus,
     RawWriteError,
     _next_available_path,
+    format_pending_volume,
     list_raw,
     mark_status,
+    pending_char_count,
+    pending_is_oversized,
     read_raw,
     write_raw,
 )
@@ -288,3 +292,62 @@ def test_mark_status_signature_accepts_iterable_not_single_entry() -> None:
         )
         args = get_args(annotation)
         assert RawEntry in args
+
+
+# ---------------------------------------------------------------------------
+# Pending-volume heuristics
+# ---------------------------------------------------------------------------
+
+
+def _entry_with_body(body: str) -> RawEntry:
+    return RawEntry(
+        path=Path("raw/2026/2026-05-07-1820.md"),
+        frontmatter=_chat_fm(_NOW),
+        body=body,
+    )
+
+
+def test_pending_char_count_sums_body_lengths() -> None:
+    entries = [_entry_with_body("abc"), _entry_with_body("de"), _entry_with_body("")]
+    assert pending_char_count(entries) == 5
+
+
+def test_pending_char_count_empty_sequence_is_zero() -> None:
+    assert pending_char_count([]) == 0
+
+
+def test_format_pending_volume_singular_uses_entry_noun() -> None:
+    assert format_pending_volume(1, 500) == "1 pending entry (500 chars)"
+
+
+def test_format_pending_volume_plural_uses_entries_noun() -> None:
+    assert format_pending_volume(3, 999) == "3 pending entries (999 chars)"
+
+
+def test_format_pending_volume_below_1000_chars_shows_raw_char_count() -> None:
+    assert format_pending_volume(2, 750) == "2 pending entries (750 chars)"
+
+
+def test_format_pending_volume_at_1000_chars_switches_to_k_suffix() -> None:
+    assert format_pending_volume(2, 1000) == "2 pending entries (~1k chars)"
+
+
+def test_format_pending_volume_large_char_count_uses_floored_k_suffix() -> None:
+    assert format_pending_volume(4, 250_500) == "4 pending entries (~250k chars)"
+
+
+def test_pending_is_oversized_false_at_threshold_true_just_above() -> None:
+    """Boundary: the predicate is strictly greater-than the threshold."""
+    assert pending_is_oversized(PENDING_CHARS_WARN_THRESHOLD) is False
+    assert pending_is_oversized(PENDING_CHARS_WARN_THRESHOLD + 1) is True
+
+
+def test_pending_is_oversized_reads_threshold_from_module_at_call_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Monkeypatching the module constant must change the predicate's verdict."""
+    from remory import raw
+
+    monkeypatch.setattr(raw, "PENDING_CHARS_WARN_THRESHOLD", 100)
+    assert raw.pending_is_oversized(101) is True
+    assert raw.pending_is_oversized(100) is False

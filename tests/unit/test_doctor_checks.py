@@ -13,7 +13,7 @@ Pinned tests:
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -35,6 +35,7 @@ from remory.commands.doctor_cmd import (
     _check_topics_summary,
 )
 from remory.ui import CheckStatus
+from tests.conftest import SeededTopic
 from tests.fakes.fake_backend import FakeBackend
 
 
@@ -250,3 +251,34 @@ def test_check_topic_emits_fail_row_when_meta_yaml_unparseable(
     rows = _check_topic(topic_dir, strict=False)
     assert len(rows) == 1
     assert rows[0].status is CheckStatus.FAIL
+
+
+def test_check_topic_emits_pending_oversized_warn_row_when_bodies_exceed_threshold(
+    seeded_topic_factory: Callable[..., SeededTopic],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Past the (patched-small) heuristic size, a per-topic WARN row nudges
+    the user to consolidate before extract slows or fails."""
+    from remory import raw
+
+    monkeypatch.setattr(raw, "PENDING_CHARS_WARN_THRESHOLD", 10)
+    seeded = seeded_topic_factory(pending_count=2)
+    rows = _check_topic(seeded.topic_dir, strict=False)
+    oversized = [r for r in rows if r.id.endswith("/pending_oversized")]
+    assert len(oversized) == 1
+    row = oversized[0]
+    assert row.status is CheckStatus.WARN
+    # Written bodies gain a trailing newline: "raw entry 0\n" + "raw entry 1\n"
+    # = 24 chars over the 2 entries.
+    assert "2 pending entries (24 chars)" in row.detail
+    expected_tail = f"run 'remory sleep {seeded.topic_dir.name}' before extract slows or fails."
+    assert expected_tail in row.detail
+
+
+def test_check_topic_omits_pending_oversized_row_when_under_threshold(
+    seeded_topic_factory: Callable[..., SeededTopic],
+) -> None:
+    """Under the threshold, doctor stays quiet — no OK/WARN oversized row."""
+    seeded = seeded_topic_factory(pending_count=2)
+    rows = _check_topic(seeded.topic_dir, strict=False)
+    assert not any(r.id.endswith("/pending_oversized") for r in rows)

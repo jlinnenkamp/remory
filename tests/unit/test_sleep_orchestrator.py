@@ -712,6 +712,74 @@ def test_sleep_drift_drop_preview_truncates_to_200_chars(
 
 
 # ---------------------------------------------------------------------------
+# Oversized-pending heads-up (warning only)
+# ---------------------------------------------------------------------------
+
+
+def test_sleep_oversized_pending_emits_heads_up_line_and_warning_log_then_consolidates(
+    seeded_topic: SeededTopic,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Past the (patched-small) size heuristic, the preamble warns via the
+    progress callback and a WARNING log, then extract proceeds normally."""
+    from remory import raw
+
+    monkeypatch.setattr(raw, "PENDING_CHARS_WARN_THRESHOLD", 10)
+    captured: list[str] = []
+    backend = FakeBackend(headless_results=_all_responses_for_full_pipeline(seeded_topic))
+
+    with caplog.at_level(logging.WARNING, logger="remory.sleep.orchestrator"):
+        result = sleep(
+            topic_dir=seeded_topic.topic_dir,
+            backend=backend,
+            progress=captured.append,
+        )
+
+    # User-facing heads-up. Written bodies gain a trailing newline, so
+    # "raw entry 0\n" + "raw entry 1\n" = 24 chars over the 2 entries.
+    heads_up = [line for line in captured if line.startswith("Heads-up:")]
+    assert len(heads_up) == 1
+    assert "2 pending entries (24 chars) is a lot" in heads_up[0]
+    assert "Consolidating anyway" in heads_up[0]
+    # Durable WARNING record with the structured metrics.
+    warn_records = [
+        r
+        for r in caplog.records
+        if r.levelno == logging.WARNING and getattr(r, "pending_chars", None) is not None
+    ]
+    assert len(warn_records) == 1
+    rec = warn_records[0]
+    assert getattr(rec, "stage", None) == "extract"
+    assert getattr(rec, "pending_count", None) == 2
+    assert getattr(rec, "pending_chars", None) == 24
+    assert getattr(rec, "topic", None) == seeded_topic.topic_dir.name
+    # The warning does NOT abort: the run still consolidated.
+    assert result.status is SleepStatus.SUCCESS
+    assert result.consolidated_count == 2
+
+
+def test_sleep_under_threshold_pending_emits_no_heads_up_line(
+    seeded_topic: SeededTopic,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Under the (default, large) threshold, no heads-up line and no
+    pending-volume WARNING record."""
+    captured: list[str] = []
+    backend = FakeBackend(headless_results=_all_responses_for_full_pipeline(seeded_topic))
+
+    with caplog.at_level(logging.WARNING, logger="remory.sleep.orchestrator"):
+        sleep(
+            topic_dir=seeded_topic.topic_dir,
+            backend=backend,
+            progress=captured.append,
+        )
+
+    assert not any(line.startswith("Heads-up:") for line in captured)
+    assert not any(getattr(r, "pending_chars", None) is not None for r in caplog.records)
+
+
+# ---------------------------------------------------------------------------
 # SectionOutcome / SleepResult sanity
 # ---------------------------------------------------------------------------
 
