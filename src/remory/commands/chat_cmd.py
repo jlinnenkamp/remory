@@ -43,6 +43,33 @@ def _default_backend_factory() -> Backend:
     return ClaudeCodeBackend()
 
 
+def _warn_capture_failed(*, topic_name: str, transcript_path: Path | None) -> None:
+    """Surface a user-facing capture-failure message on stderr.
+
+    After a clean session exit, if the transcript can't be located or
+    parsed, the raw entry is not written — but the user must know, because
+    the promise is "your words don't disappear." Point at the Claude
+    transcript on disk (when known) so the loss is recoverable.
+    """
+    log_path = paths.logs_dir() / "remory.log"
+    if transcript_path is not None:
+        message = (
+            f"Couldn't save this conversation to {topic_name} — "
+            "it won't be in the next sleep.\n"
+            "Your words aren't lost: the Claude transcript is still at\n"
+            f"  {transcript_path}\n"
+            f"See the log for details: {log_path}\n"
+        )
+    else:
+        message = (
+            f"Couldn't save this conversation to {topic_name} — "
+            "it won't be in the next sleep.\n"
+            "I couldn't find the Claude transcript for this session to recover it.\n"
+            f"See the log for details: {log_path}\n"
+        )
+    sys.stderr.write(message)
+
+
 def _existing_topics(topics_root: Path) -> tuple[str, ...]:
     if not topics_root.is_dir():
         return ()
@@ -134,6 +161,7 @@ def run_chat(
                     "session_id": session_id,
                 },
             )
+            _warn_capture_failed(topic_name=topic_name, transcript_path=transcript_path)
             return
 
         try:
@@ -144,6 +172,7 @@ def run_chat(
                 transcript_path,
                 exc,
             )
+            _warn_capture_failed(topic_name=topic_name, transcript_path=transcript_path)
             return
 
         if not body.strip():
