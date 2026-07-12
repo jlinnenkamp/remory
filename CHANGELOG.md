@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cleanly — `state.md` untouched, raw entries left pending, the
   pre-sleep backup in place — instead of writing an empty section and
   reporting success.
+- `remory chat` now tells you when it couldn't capture a conversation as
+  a raw entry (an unreadable or missing transcript after a clean session),
+  pointing at the Claude transcript on disk so your words are recoverable
+  — instead of failing silently with only the absent "Captured chat as…"
+  line as a cue.
 
 ## [0.2.0] - 2026-07-12
 

@@ -254,6 +254,206 @@ def test_run_chat_resume_flag_passes_through_to_backend(
 
 
 # ---------------------------------------------------------------------------
+# Capture-failure visibility (review finding #2): a clean exit whose
+# transcript is missing/unreadable must surface a recoverable message on
+# stderr rather than failing silently.
+# ---------------------------------------------------------------------------
+
+
+def test_run_chat_clean_exit_missing_session_id_warns_on_stderr_and_writes_no_raw(
+    isolated_xdg: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    topic_dir = _seed_topic(isolated_xdg)
+    before = read_meta(topic_dir).pending_count
+
+    home = isolated_xdg / "claude_home"
+    (home / "projects").mkdir(parents=True)
+    monkeypatch.setenv("FAKE_CLAUDE_HOME", str(home))
+    encoded = transcripts.encode_cwd_for_claude(topic_dir.resolve())
+    pdir = home / "projects" / encoded
+    pdir.mkdir(parents=True)
+    transcript_path = pdir / "session-ccc.jsonl"
+    _write_jsonl(transcript_path, session_id="session-ccc")
+
+    backend = FakeBackend(
+        chat_result=ChatResult(
+            exit_code=0,
+            session_id=None,  # clean exit but no session_id
+            transcript_path=transcript_path,
+            duration_seconds=1.0,
+            cwd=topic_dir,
+        )
+    )
+    run_chat(
+        topic_name="workout",
+        continue_session=False,
+        backend_factory=lambda: backend,
+    )
+
+    captured = capsys.readouterr()
+    assert "Couldn't save this conversation to workout" in captured.err
+    assert str(transcript_path) in captured.err
+    assert "Captured chat as" not in captured.out
+
+    assert list_raw(topic_dir, status=RawStatus.PENDING) == []
+    assert read_meta(topic_dir).pending_count == before
+
+
+def test_run_chat_clean_exit_missing_transcript_path_warns_cannot_recover_and_writes_no_raw(
+    isolated_xdg: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    topic_dir = _seed_topic(isolated_xdg)
+    before = read_meta(topic_dir).pending_count
+
+    backend = FakeBackend(
+        chat_result=ChatResult(
+            exit_code=0,
+            session_id=None,
+            transcript_path=None,  # nothing to recover
+            duration_seconds=1.0,
+            cwd=topic_dir,
+        )
+    )
+    run_chat(
+        topic_name="workout",
+        continue_session=False,
+        backend_factory=lambda: backend,
+    )
+
+    captured = capsys.readouterr()
+    assert "Couldn't save this conversation to workout" in captured.err
+    assert "couldn't find the Claude transcript" in captured.err
+    assert "Captured chat as" not in captured.out
+
+    assert list_raw(topic_dir, status=RawStatus.PENDING) == []
+    assert read_meta(topic_dir).pending_count == before
+
+
+def test_run_chat_clean_exit_transcript_parse_error_warns_with_path_and_writes_no_raw(
+    isolated_xdg: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    topic_dir = _seed_topic(isolated_xdg)
+    before = read_meta(topic_dir).pending_count
+
+    home = isolated_xdg / "claude_home"
+    (home / "projects").mkdir(parents=True)
+    monkeypatch.setenv("FAKE_CLAUDE_HOME", str(home))
+    encoded = transcripts.encode_cwd_for_claude(topic_dir.resolve())
+    pdir = home / "projects" / encoded
+    pdir.mkdir(parents=True)
+    transcript_path = pdir / "session-ddd.jsonl"
+    _write_jsonl(transcript_path, session_id="session-ddd")
+
+    def _boom(_path: Path) -> str:
+        raise transcripts.TranscriptParseError("unreadable")
+
+    monkeypatch.setattr(transcripts, "to_markdown", _boom)
+
+    backend = FakeBackend(
+        chat_result=ChatResult(
+            exit_code=0,
+            session_id="session-ddd",
+            transcript_path=transcript_path,
+            duration_seconds=1.0,
+            cwd=topic_dir,
+        )
+    )
+    run_chat(
+        topic_name="workout",
+        continue_session=False,
+        backend_factory=lambda: backend,
+    )
+
+    captured = capsys.readouterr()
+    assert "Couldn't save this conversation to workout" in captured.err
+    assert str(transcript_path) in captured.err
+    assert "Captured chat as" not in captured.out
+
+    assert list_raw(topic_dir, status=RawStatus.PENDING) == []
+    assert read_meta(topic_dir).pending_count == before
+
+
+def test_run_chat_success_path_writes_raw_and_prints_stdout_and_no_stderr_capture_warning(
+    isolated_xdg: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    topic_dir = _seed_topic(isolated_xdg)
+
+    home = isolated_xdg / "claude_home"
+    (home / "projects").mkdir(parents=True)
+    monkeypatch.setenv("FAKE_CLAUDE_HOME", str(home))
+    encoded = transcripts.encode_cwd_for_claude(topic_dir.resolve())
+    pdir = home / "projects" / encoded
+    pdir.mkdir(parents=True)
+    transcript_path = pdir / "session-eee.jsonl"
+    _write_jsonl(transcript_path, session_id="session-eee")
+
+    backend = FakeBackend(
+        chat_result=ChatResult(
+            exit_code=0,
+            session_id="session-eee",
+            transcript_path=transcript_path,
+            duration_seconds=1.0,
+            cwd=topic_dir,
+        )
+    )
+    run_chat(
+        topic_name="workout",
+        continue_session=False,
+        backend_factory=lambda: backend,
+    )
+
+    captured = capsys.readouterr()
+    assert "Captured chat as" in captured.out
+    assert "Couldn't save this conversation" not in captured.err
+    assert len(list_raw(topic_dir, status=RawStatus.PENDING)) == 1
+
+
+def test_run_chat_clean_exit_empty_transcript_stays_quiet_on_stderr(
+    isolated_xdg: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    topic_dir = _seed_topic(isolated_xdg)
+
+    home = isolated_xdg / "claude_home"
+    (home / "projects").mkdir(parents=True)
+    monkeypatch.setenv("FAKE_CLAUDE_HOME", str(home))
+    encoded = transcripts.encode_cwd_for_claude(topic_dir.resolve())
+    pdir = home / "projects" / encoded
+    pdir.mkdir(parents=True)
+    transcript_path = pdir / "session-fff.jsonl"
+    _write_jsonl(transcript_path, session_id="session-fff")
+
+    monkeypatch.setattr(transcripts, "to_markdown", lambda _path: "   ")
+
+    backend = FakeBackend(
+        chat_result=ChatResult(
+            exit_code=0,
+            session_id="session-fff",
+            transcript_path=transcript_path,
+            duration_seconds=1.0,
+            cwd=topic_dir,
+        )
+    )
+    run_chat(
+        topic_name="workout",
+        continue_session=False,
+        backend_factory=lambda: backend,
+    )
+
+    captured = capsys.readouterr()
+    assert "Couldn't save this conversation" not in captured.err
+    assert list_raw(topic_dir, status=RawStatus.PENDING) == []
+
+
+# ---------------------------------------------------------------------------
 # D1 pin: chat_cmd owns the nudge; SessionEnd hook never prints it.
 # ---------------------------------------------------------------------------
 
