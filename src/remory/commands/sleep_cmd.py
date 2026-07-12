@@ -84,7 +84,12 @@ def run_sleep(
     topics_root = data_dir / "topics"
 
     if if_due:
-        _run_if_due(topics_root=topics_root, dry_run=dry_run, factory=factory)
+        _run_if_due(
+            topics_root=topics_root,
+            dry_run=dry_run,
+            factory=factory,
+            data_dir=data_dir,
+        )
         return
 
     if topic_name is None:
@@ -101,6 +106,7 @@ def run_sleep(
         backend=backend,
         dry_run=dry_run,
         progress=_stderr_progress,
+        claude_cwd=data_dir,
     )
     print_sleep_summary(result)
 
@@ -110,6 +116,7 @@ def _run_if_due(
     topics_root: Path,
     dry_run: bool,
     factory: Callable[[], Backend],
+    data_dir: Path,
 ) -> None:
     """Iterate topics under ``--if-due``.
 
@@ -151,6 +158,7 @@ def _run_if_due(
                 backend=backend,
                 dry_run=dry_run,
                 progress=_stderr_progress,
+                claude_cwd=data_dir,
             )
         except LockBusyError as exc:
             results.append((topic_dir.name, f"FAIL (lock busy: {exc})"))

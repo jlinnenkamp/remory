@@ -42,6 +42,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -188,6 +189,7 @@ def _invoke_with_invocation_retries(
     backend: Backend,
     *,
     prompt: str,
+    cwd: Path | None,
 ) -> str:
     """Call ``backend.headless`` once, with tenacity retrying invocation errors.
 
@@ -202,7 +204,7 @@ def _invoke_with_invocation_retries(
     )
     for attempt in retrying:
         with attempt:
-            result = backend.headless(prompt=prompt, agent="extractor", json_output=True)
+            result = backend.headless(prompt=prompt, agent="extractor", cwd=cwd, json_output=True)
             return result.text
     # Unreachable: ``reraise=True`` plus ``stop_after_attempt`` either returns
     # in the loop body above or re-raises the underlying exception.
@@ -281,6 +283,7 @@ def _extract_batch(
     topic: Topic,
     batch: Sequence[RawEntry],
     valid_section_ids: frozenset[str],
+    cwd: Path | None = None,
 ) -> ExtractResult:
     """Run stage 1 for a single batch of raw entries.
 
@@ -298,7 +301,7 @@ def _extract_batch(
     # First attempt: standard prompt.
     prompt = render_extract_prompt(ctx, stricter=False)
     try:
-        text = _invoke_with_invocation_retries(backend, prompt=prompt)
+        text = _invoke_with_invocation_retries(backend, prompt=prompt, cwd=cwd)
     except RetryError as exc:
         # Should not happen (reraise=True propagates the wrapped exception),
         # but defensively wrap it as an ExtractError so callers do not see a
@@ -314,7 +317,7 @@ def _extract_batch(
         )
         stricter_prompt = render_extract_prompt(ctx, stricter=True)
         try:
-            text2 = _invoke_with_invocation_retries(backend, prompt=stricter_prompt)
+            text2 = _invoke_with_invocation_retries(backend, prompt=stricter_prompt, cwd=cwd)
         except RetryError as exc:
             raise ExtractError(f"extract invocation failed (stricter pass): {exc}") from exc
         try:
@@ -331,6 +334,7 @@ def extract(
     topic: Topic,
     pending: Sequence[RawEntry],
     progress: Callable[[str], None] | None = None,
+    cwd: Path | None = None,
 ) -> ExtractResult:
     """Run stage 1: extract candidate updates from ``pending`` raw entries.
 
@@ -383,6 +387,7 @@ def extract(
                 topic=topic,
                 batch=batch,
                 valid_section_ids=valid_section_ids,
+                cwd=cwd,
             )
         )
     return _merge_results(results)

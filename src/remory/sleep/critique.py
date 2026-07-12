@@ -42,7 +42,7 @@ class CritiqueError(Exception):
     """Raised when critique fails (empty output, or backend errors after retries)."""
 
 
-def _invoke_with_retries(backend: Backend, *, prompt: str) -> str:
+def _invoke_with_retries(backend: Backend, *, prompt: str, cwd: Path | None) -> str:
     retrying = Retrying(
         retry=retry_if_exception_type((BackendTimeoutError, BackendInvocationError)),
         stop=stop_after_attempt(3),
@@ -51,7 +51,7 @@ def _invoke_with_retries(backend: Backend, *, prompt: str) -> str:
     )
     for attempt in retrying:
         with attempt:
-            result = backend.headless(prompt=prompt, agent="critic", json_output=False)
+            result = backend.headless(prompt=prompt, agent="critic", cwd=cwd, json_output=False)
             return result.text
     raise RuntimeError("unreachable: tenacity Retrying exited loop without returning or raising")
 
@@ -62,6 +62,7 @@ def write_review(
     topic: Topic,
     state_md_text: str,
     review_path: Path,
+    cwd: Path | None = None,
 ) -> None:
     """Run stage 3 and atomically write ``_review.md``.
 
@@ -75,7 +76,7 @@ def write_review(
     )
     prompt = render_critique_prompt(ctx)
     try:
-        text = _invoke_with_retries(backend, prompt=prompt)
+        text = _invoke_with_retries(backend, prompt=prompt, cwd=cwd)
     except (BackendInvocationError, BackendOutputError, BackendTimeoutError) as exc:
         raise CritiqueError(f"critique backend failed: {exc}") from exc
 

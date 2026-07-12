@@ -265,6 +265,7 @@ def sleep(
     dry_run: bool = False,
     lock_timeout: float = 0.0,
     progress: Callable[[str], None] | None = None,
+    claude_cwd: Path | None = None,
 ) -> SleepResult:
     """Run the sleep pipeline for ``topic_dir``.
 
@@ -310,6 +311,14 @@ def sleep(
     boundary: extract start, per-section merge/append start, critique
     start. ``None`` (the default) disables progress output — tests
     pass ``None``; the CLI provides a stderr-writing callback.
+
+    ``claude_cwd`` is the working directory for the extract/merge/critique
+    headless ``claude`` calls. The CLI passes the data-dir root so
+    ``claude`` discovers the Remory subagents at ``<data_dir>/.claude/
+    agents/`` regardless of where ``remory sleep`` was launched from, and
+    so these internal one-shot calls are never captured as raw entries.
+    ``None`` (the default, used by tests/direct callers) leaves the
+    subprocess cwd unset (today's behaviour).
     """
     run_started_at = datetime.now(UTC)
     run_id = _format_run_id(run_started_at)
@@ -327,6 +336,7 @@ def sleep(
             run_started_at=run_started_at,
             state_path=state_path,
             progress=progress,
+            claude_cwd=claude_cwd,
         )
 
 
@@ -339,6 +349,7 @@ def _sleep_under_lock(
     run_started_at: datetime,
     state_path: Path,
     progress: Callable[[str], None] | None,
+    claude_cwd: Path | None,
 ) -> SleepResult:
     """Step 2 onward. Caller must hold the topic lock."""
 
@@ -414,7 +425,13 @@ def _sleep_under_lock(
         f"{'entry' if len(pending) == 1 else 'entries'}..."
     )
     try:
-        extract_result = extract(backend=backend, topic=topic, pending=pending, progress=_emit)
+        extract_result = extract(
+            backend=backend,
+            topic=topic,
+            pending=pending,
+            progress=_emit,
+            cwd=claude_cwd,
+        )
     except ExtractError as exc:
         _log.error("sleep: extract failed", extra=extract_extra)
         raise SleepError(
@@ -586,6 +603,7 @@ def _sleep_under_lock(
                 persona=persona,
                 knobs=knobs,
                 revise=revise,
+                cwd=claude_cwd,
             )
         except (BackendError, MergeError) as exc:
             _log.error(
@@ -645,6 +663,7 @@ def _sleep_under_lock(
                 topic=topic,
                 state_md_text=proposed_text,
                 review_path=review_path_candidate,
+                cwd=claude_cwd,
             )
         except CritiqueError as exc:
             _log.warning(

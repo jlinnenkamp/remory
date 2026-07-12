@@ -23,6 +23,7 @@ import logging
 import re
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC
+from pathlib import Path
 
 from tenacity import (
     Retrying,
@@ -71,7 +72,7 @@ class MergeError(Exception):
 # ---------------------------------------------------------------------------
 
 
-def _invoke_with_retries(backend: Backend, *, prompt: str) -> str:
+def _invoke_with_retries(backend: Backend, *, prompt: str, cwd: Path | None) -> str:
     retrying = Retrying(
         retry=retry_if_exception_type((BackendTimeoutError, BackendInvocationError)),
         stop=stop_after_attempt(3),
@@ -80,7 +81,7 @@ def _invoke_with_retries(backend: Backend, *, prompt: str) -> str:
     )
     for attempt in retrying:
         with attempt:
-            result = backend.headless(prompt=prompt, agent="merger", json_output=False)
+            result = backend.headless(prompt=prompt, agent="merger", cwd=cwd, json_output=False)
             return result.text
     raise RuntimeError("unreachable: tenacity Retrying exited loop without returning or raising")
 
@@ -115,6 +116,7 @@ def _invoke_validated(
     *,
     build_prompt: Callable[[bool], str],
     section: SchemaSection,
+    cwd: Path | None,
 ) -> str:
     """Invoke the merger and enforce the two-tier anti-degeneracy policy.
 
@@ -124,7 +126,7 @@ def _invoke_validated(
     degenerate, :class:`MergeError` is raised (the orchestrator maps this to
     a clean abort -- no partial write).
     """
-    text = _invoke_with_retries(backend, prompt=build_prompt(False))
+    text = _invoke_with_retries(backend, prompt=build_prompt(False), cwd=cwd)
     reason = _degenerate_reason(text)
     if reason is None:
         return text
@@ -132,7 +134,7 @@ def _invoke_validated(
         "merge: degenerate output; retrying with stricter prompt",
         extra={"section_id": section.id, "stage": "merge", "reason": reason},
     )
-    text = _invoke_with_retries(backend, prompt=build_prompt(True))
+    text = _invoke_with_retries(backend, prompt=build_prompt(True), cwd=cwd)
     reason = _degenerate_reason(text)
     if reason is None:
         return text
@@ -148,6 +150,7 @@ def merge_section(
     persona: str,
     knobs: Knobs,
     revise: bool,
+    cwd: Path | None = None,
 ) -> str:
     """Run stage 2 for a single non-append-only section.
 
@@ -196,14 +199,14 @@ def merge_section(
     def build_draft_prompt(stricter: bool) -> str:
         return render_merge_prompt(ctx, stricter=stricter)
 
-    draft = _invoke_validated(backend, build_prompt=build_draft_prompt, section=section)
+    draft = _invoke_validated(backend, build_prompt=build_draft_prompt, section=section, cwd=cwd)
     if not revise:
         return draft
 
     def build_revise_prompt(stricter: bool) -> str:
         return render_merge_revise_prompt(ctx, draft=draft, stricter=stricter)
 
-    return _invoke_validated(backend, build_prompt=build_revise_prompt, section=section)
+    return _invoke_validated(backend, build_prompt=build_revise_prompt, section=section, cwd=cwd)
 
 
 # ---------------------------------------------------------------------------

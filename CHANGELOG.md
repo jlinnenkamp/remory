@@ -16,6 +16,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failure. A single raw entry larger than one batch is still flagged as
   possibly failing (it can't be split).
 
+### Fixed
+
+- `remory sleep` now runs the `claude` subprocess in your Remory data
+  directory, so its extract/merge/critique subagents resolve no matter
+  where you launch `remory sleep` from. Previously, running it from a
+  directory outside the data dir failed with "agent 'extractor' not
+  found".
+
 ## [0.2.1] - 2026-07-12
 
 ### Added

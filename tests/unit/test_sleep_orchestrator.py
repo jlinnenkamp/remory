@@ -24,6 +24,10 @@ from remory.sleep import (
     sleep,
 )
 from remory.sleep import extract as extract_mod
+from remory.sleep.critique import write_review
+from remory.sleep.extract import ExtractCandidate
+from remory.sleep.extract import extract as extract_fn
+from remory.sleep.merge import merge_section
 from remory.state import (
     StateDoc,
     StateFrontmatter,
@@ -32,7 +36,7 @@ from remory.state import (
     read_state,
     write_state,
 )
-from remory.topic import read_meta
+from remory.topic import load_topic, read_meta
 from tests.conftest import SeededTopic
 from tests.fakes.fake_backend import FakeBackend
 
@@ -1001,6 +1005,109 @@ def test_sleep_lone_oversized_entry_emits_caveat_only_no_batch_line(
     info_records = [r for r in caplog.records if getattr(r, "batch_count", None) is not None]
     assert len(info_records) == 1
     assert getattr(info_records[0], "batch_count", None) == 1
+
+
+# ---------------------------------------------------------------------------
+# claude_cwd threading (subagent discovery fix)
+# ---------------------------------------------------------------------------
+
+
+def test_sleep_runs_every_headless_call_in_claude_cwd(
+    seeded_topic: SeededTopic,
+) -> None:
+    """Every extract/merge/critique headless call runs in ``claude_cwd``.
+
+    Regression for "agent 'extractor' not found": the sleep pipeline must
+    run the ``claude`` subprocess in the Remory data-dir root so its
+    subagents at ``<data_dir>/.claude/agents/`` resolve regardless of the
+    shell cwd ``remory sleep`` was launched from.
+    """
+    data_dir_root = seeded_topic.topic_dir.parent
+    backend = FakeBackend(headless_results=_all_responses_for_full_pipeline(seeded_topic))
+
+    sleep(
+        topic_dir=seeded_topic.topic_dir,
+        backend=backend,
+        claude_cwd=data_dir_root,
+    )
+
+    # 6 calls: extract + 2*(merge draft+revise) + critique. Append-only is
+    # mechanical (no backend call).
+    assert len(backend.headless_calls) == 6
+    assert [c["cwd"] for c in backend.headless_calls] == [data_dir_root] * 6
+
+
+def test_sleep_default_claude_cwd_none_leaves_headless_cwd_unset(
+    seeded_topic: SeededTopic,
+) -> None:
+    """Omitting ``claude_cwd`` preserves today's behaviour (cwd stays None)."""
+    backend = FakeBackend(headless_results=_all_responses_for_full_pipeline(seeded_topic))
+
+    sleep(topic_dir=seeded_topic.topic_dir, backend=backend)
+
+    assert backend.headless_calls
+    assert all(c["cwd"] is None for c in backend.headless_calls)
+
+
+def test_extract_forwards_cwd_to_backend_headless(
+    seeded_topic: SeededTopic,
+) -> None:
+    topic = load_topic(seeded_topic.topic_dir)
+    pending = list_raw(seeded_topic.topic_dir, status=RawStatus.PENDING)
+    marker = Path("/data-dir-root")
+    backend = FakeBackend(headless_results=[_result(_job_profile_extract_payload(seeded_topic))])
+
+    extract_fn(backend=backend, topic=topic, pending=pending, cwd=marker)
+
+    assert backend.headless_calls
+    assert all(c["cwd"] == marker for c in backend.headless_calls)
+
+
+def test_merge_section_forwards_cwd_to_backend_headless(
+    seeded_topic: SeededTopic,
+) -> None:
+    topic = load_topic(seeded_topic.topic_dir)
+    section = next(s for s in topic.schema.sections if not s.append_only)
+    p0 = seeded_topic.pending_paths[0]
+    rel0 = f"raw/{p0.parent.name}/{p0.name}"
+    candidate = ExtractCandidate(text="x", evidence=rel0)
+    marker = Path("/data-dir-root")
+    backend = FakeBackend(headless_results=[_result("body\n"), _result("revised\n")])
+
+    merge_section(
+        backend=backend,
+        section=section,
+        current_text="",
+        candidates=[candidate],
+        persona=topic.schema.persona,
+        knobs=topic.meta.knobs,
+        revise=True,
+        cwd=marker,
+    )
+
+    # Draft + revise -> both calls carry the cwd.
+    assert len(backend.headless_calls) == 2
+    assert all(c["cwd"] == marker for c in backend.headless_calls)
+
+
+def test_write_review_forwards_cwd_to_backend_headless(
+    seeded_topic: SeededTopic,
+    tmp_path: Path,
+) -> None:
+    topic = load_topic(seeded_topic.topic_dir)
+    marker = Path("/data-dir-root")
+    backend = FakeBackend(headless_results=[_result("# Review\n\nok\n")])
+
+    write_review(
+        backend=backend,
+        topic=topic,
+        state_md_text="# X\n\nbody\n",
+        review_path=tmp_path / "_review.md",
+        cwd=marker,
+    )
+
+    assert len(backend.headless_calls) == 1
+    assert backend.headless_calls[0]["cwd"] == marker
 
 
 # ---------------------------------------------------------------------------
