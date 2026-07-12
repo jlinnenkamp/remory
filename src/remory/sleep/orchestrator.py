@@ -37,16 +37,18 @@ Schema-drift detection (bidirectional walk):
     silently drop user-authored content whose section title is not in
     the schema (e.g. a hand-edited "# Notes" section, or a section
     removed in a schema migration). Nothing the user wrote disappears
-    silently: each drift section is logged at WARNING level, recorded
-    in :attr:`SleepResult.notes`, and surfaces via the
-    ``SUCCESS_WITH_WARNINGS`` status. The pre-sleep ``.bak`` is the
-    recovery path.
+    silently: each drift section is preserved verbatim, carried through
+    to the END of the rewritten ``state.md`` (after the schema
+    sections, in source order). Preservation is also logged at WARNING
+    level, recorded in :attr:`SleepResult.notes`, and surfaces via the
+    ``SUCCESS_WITH_WARNINGS`` status. The pre-sleep ``.bak`` remains an
+    additional recovery path.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -202,12 +204,13 @@ def _drift_sections(
 ) -> list[StateSection]:
     """Return state.md sections whose titles are not present in the schema.
 
-    These are dropped from the rewritten ``state.md`` (the schema is
-    the source of truth for shape) but their existence is surfaced to
-    the user via WARNING-level structured logs and a note in
-    :class:`SleepResult`. The pre-sleep ``.bak`` is the recovery path.
-    Order is preserved from the source document so warnings have a
-    stable, user-meaningful sequence.
+    These are preserved in the rewritten ``state.md`` -- carried
+    through verbatim at the END of the document (after the schema
+    sections), and their existence is surfaced to the user via
+    WARNING-level structured logs and a note in :class:`SleepResult`.
+    The pre-sleep ``.bak`` remains an additional recovery path. Order
+    is preserved from the source document so both the warnings and the
+    carried-through sections have a stable, user-meaningful sequence.
     """
     if doc is None:
         return []
@@ -223,8 +226,15 @@ def _build_state_doc(
     section_bodies: Mapping[str, str],
     entries_consolidated: int,
     last_consolidated: datetime,
+    drift_sections: Sequence[StateSection] = (),
 ) -> StateDoc:
-    """Assemble a StateDoc from per-section bodies."""
+    """Assemble a StateDoc from per-section bodies.
+
+    ``drift_sections`` (sections present in the old ``state.md`` whose
+    titles are not in the schema) are appended verbatim AFTER the
+    schema sections, in source order, so user-authored content is
+    preserved rather than dropped on rewrite.
+    """
     fm = StateFrontmatter(
         schema=schema_name,
         schema_version=schema_version,
@@ -235,6 +245,7 @@ def _build_state_doc(
         StateSection(title=section.title, body=section_bodies.get(section.id, ""))
         for section in schema_sections
     ]
+    sections.extend(drift_sections)
     return StateDoc(frontmatter=fm, sections=sections)
 
 
@@ -281,10 +292,12 @@ def sleep(
     compare); iterating only the schema would silently drop
     user-authored content whose section title is no longer in the
     schema. Nothing the user wrote disappears silently. Each drift
-    section is logged at WARNING level (with a 200-char content
-    preview), recorded in :attr:`SleepResult.notes`, and turns the run
-    into ``SUCCESS_WITH_WARNINGS``. The pre-sleep ``.bak`` is the
-    recovery path.
+    section is preserved verbatim, carried through to the END of the
+    rewritten ``state.md`` (after the schema sections, in source
+    order); the preservation is logged at WARNING level (with a
+    200-char content preview), recorded in :attr:`SleepResult.notes`,
+    and turns the run into ``SUCCESS_WITH_WARNINGS``. The pre-sleep
+    ``.bak`` remains an additional recovery path.
 
     Progress reporting: ``progress`` is a per-stage callback used by
     the CLI to surface what's happening during a long-running sleep
@@ -437,24 +450,33 @@ def _sleep_under_lock(
 
     # Bidirectional compare: detect state.md sections whose title is
     # not in the schema (drift). Nothing the user wrote disappears
-    # silently -- emit one WARNING per drift section, with a content
-    # preview, and surface via notes + SUCCESS_WITH_WARNINGS.
+    # silently -- these sections are preserved verbatim at the END of
+    # the rewritten state.md (see _build_state_doc below), and we emit
+    # one WARNING per drift section, with a content preview, and
+    # surface via notes + SUCCESS_WITH_WARNINGS.
+    #
+    # Deliberate v0.2.1 scope: we always preserve drift, without trying
+    # to distinguish "user hand-authored a section" from "a schema
+    # migration removed a section". Schema-migration-aware dropping is a
+    # future concern, not this patch.
     drift = _drift_sections(existing_doc, schema_sections)
     drift_notes: list[str] = []
     for ds in drift:
         preview = ds.body[:200]
         _log.warning(
-            "sleep: dropping drift section %r (not in schema)",
+            "sleep: preserving drift section %r (not in schema)",
             ds.title,
             extra={
                 "sleep_run_id": run_id,
                 "topic": topic_dir.name,
                 "stage": "merge",
                 "drift_section_title": ds.title,
-                "dropped_content_preview": preview,
+                "preserved_content_preview": preview,
             },
         )
-        drift_notes.append(f"dropped drift section '{ds.title}' (not in schema; see logs)")
+        drift_notes.append(
+            f"preserved section '{ds.title}' (not in schema; kept at the end of state.md)"
+        )
 
     new_bodies: dict[str, str] = {}
     section_outcomes: list[SectionOutcome] = []
@@ -576,6 +598,7 @@ def _sleep_under_lock(
         section_bodies=new_bodies,
         entries_consolidated=prior_consolidated + len(pending),
         last_consolidated=run_started_at,
+        drift_sections=drift,
     )
     proposed_text = render_state(new_doc)
 

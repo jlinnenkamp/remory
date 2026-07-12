@@ -12,7 +12,8 @@ Schema-drift detection lives in the orchestrator, not here. The
 orchestrator walks BOTH the OLD ``state.md`` sections AND the schema
 sections; iterating only the schema would silently drop user-authored
 content whose title is not in the schema. Nothing the user wrote
-disappears silently -- drift sections are surfaced via WARNING log,
+disappears silently -- drift sections are preserved verbatim at the
+end of the rewritten ``state.md`` and surfaced via WARNING log,
 ``SleepResult.notes`` entries, and ``SUCCESS_WITH_WARNINGS`` status.
 """
 

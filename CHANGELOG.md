@@ -60,6 +60,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `remory sleep` now preserves user-authored sections that aren't part
+  of the topic's schema (e.g. a hand-added `# Notes` section), carrying
+  them through verbatim at the end of `state.md` with a warning, instead
+  of dropping them (previously recoverable only from the backup).
+  Editing your `state.md` is invited by the docs; sleep no longer strips
+  sections it doesn't recognise.
 - Wizard's closing line now tells the user to type `/exit` (or press
   Ctrl+D) so the harness can take over and write the topic dir.
   Previously the wizard said "All set — I'll hand you back" and then
