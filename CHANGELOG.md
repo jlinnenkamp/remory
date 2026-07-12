@@ -7,8 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-07-12
+
 ### Added
 
+- `remory continue [topic]` — resume a conversation without retyping
+  `chat … --continue`. With no argument it resumes your
+  most-recently-active topic (by `last_chat`); with a topic name it
+  resumes that one. Equivalent to `remory chat <topic> --continue`.
+- `remory update` — update Remory in place via pipx (wraps
+  `pipx upgrade remory`). When run from a development checkout it
+  points at `git pull` instead; when pipx isn't on PATH it explains
+  how to adopt it. Exits with pipx's own status on the upgrade path.
 - `remory init --reset` wipes user state (`topics/`, `.remory/`,
   `about-me.md`) under the data dir before running init. Intended
   for testing fresh-install flows; the destructive scope is printed
@@ -189,5 +199,6 @@ harness on top of Claude Code.
   misleading "unexpected error" banner. This affected pre-release
   users who ran doctor against a virgin data directory.
 
-[Unreleased]: https://github.com/jlinnenkamp/remory/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/jlinnenkamp/remory/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/jlinnenkamp/remory/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/jlinnenkamp/remory/releases/tag/v0.1.0
