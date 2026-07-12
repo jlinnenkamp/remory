@@ -43,6 +43,7 @@ from remory.sleep.prompts import (
     render_merge_prompt,
     render_merge_revise_prompt,
 )
+from remory.state import body_has_heading_line
 from remory.topic import Knobs
 
 __all__ = [
@@ -90,18 +91,21 @@ def _degenerate_reason(text: str) -> str | None:
     string-matching):
 
     * empty or whitespace-only output, or
-    * output whose first non-empty line, after ``lstrip()``, is a top-level
-      ATX heading (equals ``"#"`` or starts with ``"# "``). The merge prompt
-      explicitly forbids the section heading ("output only the body"), so a
-      leading top-level heading is a clear violation.
+    * output that contains a Markdown heading line anywhere in the body.
+
+    The heading rule mirrors :func:`remory.state.body_has_heading_line`, which
+    is the exact section-boundary invariant the ``state.md`` parser imposes: an
+    unfenced line starting with ``"# "`` is read as a new section boundary.
+    Checking every line (fence-aware), not just the first, prevents a mid-body
+    heading from being written and then re-split into a phantom section --
+    silent data loss -- on the next :func:`~remory.state.read_state`. A bare
+    ``"#"`` or ``"#foo"`` line is body, not a boundary, so it is not flagged.
+    The merge prompt forbids emitting any heading (the caller renders it).
     """
-    stripped = text.strip()
-    if not stripped:
+    if not text.strip():
         return "empty or whitespace-only"
-    first_line = next(line for line in text.splitlines() if line.strip())
-    first_line = first_line.lstrip()
-    if first_line == "#" or first_line.startswith("# "):
-        return "starts with a top-level heading"
+    if body_has_heading_line(text):
+        return "contains a Markdown heading line"
     return None
 
 
@@ -160,9 +164,10 @@ def merge_section(
 
     Anti-degeneracy policy (two-tier, mirrors extract):
         Each backend call's output is checked by :func:`_degenerate_reason`.
-        Output that is empty/whitespace-only, or whose first non-empty line
-        is a top-level heading, is degenerate -- the merge prompt forbids the
-        heading, so a bare section body is required. On degeneracy we retry
+        Output that is empty/whitespace-only, or that contains a Markdown
+        heading line anywhere (the ``state.md`` section-boundary rule), is
+        degenerate -- the merge prompt forbids the heading, so a bare section
+        body is required. On degeneracy we retry
         ONCE with a stricter prompt. If the output is still degenerate,
         :class:`MergeError` is raised. The orchestrator maps this to a clean
         abort: ``state.md`` is untouched, the raw entries stay PENDING, and

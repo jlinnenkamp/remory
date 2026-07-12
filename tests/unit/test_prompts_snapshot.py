@@ -218,11 +218,13 @@ new evidence contradicts. Address the user in second person. Do NOT include
 the section heading -- output only the body of this section, ending with a
 single newline.
 
-IMPORTANT: your previous attempt was empty or was just a heading. Output the
-FULL rewritten section body -- the accurate existing material plus the
-integrated candidate updates -- as prose (or a bulleted list where that fits).
-No heading, no commentary, no apology. Only the section body, ending with a
-single newline.
+IMPORTANT: your previous attempt was empty, OR contained a Markdown heading
+line (a line starting with `# `). Output the FULL rewritten section body -- the
+accurate existing material plus the integrated candidate updates -- as prose
+(or a bulleted list where that fits). Do not put any heading line (a line
+starting with `# `) anywhere in the body -- the caller renders the section
+heading. No commentary, no apology. Only the section body, ending with a single
+newline.
 """
 
 
@@ -252,11 +254,13 @@ DRAFT>>>
 Output a revised body for this section only. No heading. End with a single
 newline.
 
-IMPORTANT: your previous revised output was empty or was just a heading.
-Re-output the FULL revised section body -- the accurate existing material plus
-the integrated candidate updates -- as prose (or a bulleted list where that
-fits). No heading, no commentary, no apology. Only the section body, ending
-with a single newline.
+IMPORTANT: your previous revised output was empty, OR contained a Markdown
+heading line (a line starting with `# `). Re-output the FULL revised section
+body -- the accurate existing material plus the integrated candidate updates --
+as prose (or a bulleted list where that fits). Do not put any heading line (a
+line starting with `# `) anywhere in the body -- the caller renders the section
+heading. No commentary, no apology. Only the section body, ending with a single
+newline.
 """
 
 
@@ -313,7 +317,7 @@ def test_merge_prompt_stricter_false_matches_non_stricter_golden() -> None:
 def test_merge_prompt_stricter_snapshot_matches_golden() -> None:
     rendered = render_merge_prompt(_merge_ctx(), stricter=True)
     assert rendered == _EXPECTED_MERGE_STRICTER
-    assert "your previous attempt was empty or was just a heading" in rendered
+    assert "your previous attempt was empty, OR contained a Markdown heading" in rendered
 
 
 def test_merge_revise_prompt_snapshot_matches_golden() -> None:
@@ -330,7 +334,7 @@ def test_merge_revise_prompt_stricter_false_matches_non_stricter_golden() -> Non
 def test_merge_revise_prompt_stricter_snapshot_matches_golden() -> None:
     rendered = render_merge_revise_prompt(_merge_ctx(), draft="draft body", stricter=True)
     assert rendered == _EXPECTED_MERGE_REVISE_STRICTER
-    assert "your previous revised output was empty or was just a heading" in rendered
+    assert "your previous revised output was empty, OR contained a Markdown" in rendered
 
 
 def test_critique_prompt_snapshot_matches_golden() -> None:

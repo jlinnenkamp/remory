@@ -82,12 +82,34 @@ def test_degenerate_reason_whitespace_only_is_rejected() -> None:
     assert _degenerate_reason("  \n\t\n  ") == "empty or whitespace-only"
 
 
-def test_degenerate_reason_bare_hash_is_rejected() -> None:
-    assert _degenerate_reason("#") == "starts with a top-level heading"
+def test_degenerate_reason_bare_hash_without_trailing_space_passes() -> None:
+    # The parser's section boundary requires ``"# "`` (trailing space). A bare
+    # ``"#"`` is body, not a boundary, so _degenerate_reason mirrors that and
+    # does NOT flag it.
+    assert _degenerate_reason("#\n") is None
 
 
-def test_degenerate_reason_leading_top_level_heading_is_rejected() -> None:
-    assert _degenerate_reason("# Heading\n\nsome body\n") == "starts with a top-level heading"
+def test_degenerate_reason_hashtag_word_without_trailing_space_passes() -> None:
+    # ``"#tag"`` is likewise not a parser boundary (no trailing space).
+    assert _degenerate_reason("#tag is fine\n") is None
+
+
+def test_degenerate_reason_leading_heading_line_is_rejected() -> None:
+    assert _degenerate_reason("# Heading\n\nsome body\n") == "contains a Markdown heading line"
+
+
+def test_degenerate_reason_mid_body_heading_line_is_rejected() -> None:
+    # Prose first line passes a first-line-only check, but a later ``# `` line
+    # is a section boundary the parser would re-split on -- degenerate.
+    text = "You are good at deep-focus work.\n\n# What changed recently\nYou paired more.\n"
+    assert _degenerate_reason(text) == "contains a Markdown heading line"
+
+
+def test_degenerate_reason_heading_inside_fenced_code_block_passes() -> None:
+    # A ``# comment`` line inside a fenced code block is body, not a heading
+    # (fence-aware, matching the parser).
+    text = "Here is a snippet:\n\n```python\n# not a heading\nx = 1\n```\n"
+    assert _degenerate_reason(text) is None
 
 
 def test_degenerate_reason_valid_prose_passes() -> None:
@@ -223,7 +245,7 @@ def test_merge_section_empty_first_then_valid_on_stricter_retry_returns_valid() 
     second = backend.headless_calls[1]["prompt"]
     assert isinstance(second, str)
     # The stricter clamp text is present on the retry prompt.
-    assert "your previous attempt was empty or was just a heading" in second
+    assert "your previous attempt was empty, OR contained a Markdown heading" in second
 
 
 def test_merge_section_leading_heading_first_then_valid_on_retry_returns_valid() -> None:
@@ -288,6 +310,77 @@ def test_merge_section_revise_empty_then_valid_returns_valid_revise_output() -> 
     )
     assert out == "revised body\n"
     assert len(backend.headless_calls) == 3
+
+
+def test_merge_section_mid_body_heading_first_then_valid_on_retry_returns_valid() -> None:
+    # First line is prose (would pass a first-line-only check) but a later
+    # ``# `` line is a section boundary -- degenerate, triggers stricter retry.
+    backend = FakeBackend(
+        headless_results=[
+            _result("You are good.\n\n# What changed recently\nYou paired more.\n"),
+            _result("You are good at deep-focus work.\n"),  # valid on stricter retry
+        ]
+    )
+    candidate = ExtractCandidate(text="x", evidence="raw/2026/2026-05-09-0930.md")
+    out = merge_section(
+        backend=backend,
+        section=_skills_section(),
+        current_text="OLD",
+        candidates=[candidate],
+        persona="P",
+        knobs=_KNOBS,
+        revise=False,
+    )
+    assert out == "You are good at deep-focus work.\n"
+    assert len(backend.headless_calls) == 2
+
+
+def test_merge_section_fenced_hash_is_not_degenerate_passes_through_unchanged() -> None:
+    # A ``# comment`` line inside a fenced code block is body, not a heading;
+    # the output is accepted on the first call, unchanged.
+    body = "Here is a snippet:\n\n```python\n# not a heading\nx = 1\n```\n"
+    backend = FakeBackend(headless_results=[_result(body)])
+    candidate = ExtractCandidate(text="x", evidence="raw/2026/2026-05-09-0930.md")
+    out = merge_section(
+        backend=backend,
+        section=_skills_section(),
+        current_text="OLD",
+        candidates=[candidate],
+        persona="P",
+        knobs=_KNOBS,
+        revise=False,
+    )
+    assert out == body
+    assert len(backend.headless_calls) == 1
+
+
+def test_merge_section_revise_uses_recovered_draft_not_degenerate_first_draft() -> None:
+    # Draft is degenerate on the first attempt and recovers on the stricter
+    # retry. The revise prompt must see the RECOVERED draft, never the
+    # rejected first one -- this pins the draft-recovery-before-revise ordering.
+    backend = FakeBackend(
+        headless_results=[
+            _result("# DEGENERATE_DRAFT_MARKER\n"),  # draft: degenerate (leading heading)
+            _result("RECOVERED_DRAFT_MARKER prose body\n"),  # draft: valid on stricter retry
+            _result("final revised body\n"),  # revise: valid first try
+        ]
+    )
+    candidate = ExtractCandidate(text="x", evidence="raw/2026/2026-05-09-0930.md")
+    out = merge_section(
+        backend=backend,
+        section=_skills_section(),
+        current_text="OLD",
+        candidates=[candidate],
+        persona="P",
+        knobs=_KNOBS,
+        revise=True,
+    )
+    assert out == "final revised body\n"
+    assert len(backend.headless_calls) == 3
+    revise_prompt = backend.headless_calls[2]["prompt"]
+    assert isinstance(revise_prompt, str)
+    assert "RECOVERED_DRAFT_MARKER" in revise_prompt
+    assert "DEGENERATE_DRAFT_MARKER" not in revise_prompt
 
 
 # ---------------------------------------------------------------------------

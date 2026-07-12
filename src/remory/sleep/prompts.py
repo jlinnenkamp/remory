@@ -147,11 +147,13 @@ the section heading -- output only the body of this section, ending with a
 single newline.
 {% if stricter %}
 
-IMPORTANT: your previous attempt was empty or was just a heading. Output the
-FULL rewritten section body -- the accurate existing material plus the
-integrated candidate updates -- as prose (or a bulleted list where that fits).
-No heading, no commentary, no apology. Only the section body, ending with a
-single newline.
+IMPORTANT: your previous attempt was empty, OR contained a Markdown heading
+line (a line starting with `# `). Output the FULL rewritten section body -- the
+accurate existing material plus the integrated candidate updates -- as prose
+(or a bulleted list where that fits). Do not put any heading line (a line
+starting with `# `) anywhere in the body -- the caller renders the section
+heading. No commentary, no apology. Only the section body, ending with a single
+newline.
 {% endif %}
 """
 
@@ -183,11 +185,13 @@ Output a revised body for this section only. No heading. End with a single
 newline.
 {% if stricter %}
 
-IMPORTANT: your previous revised output was empty or was just a heading.
-Re-output the FULL revised section body -- the accurate existing material plus
-the integrated candidate updates -- as prose (or a bulleted list where that
-fits). No heading, no commentary, no apology. Only the section body, ending
-with a single newline.
+IMPORTANT: your previous revised output was empty, OR contained a Markdown
+heading line (a line starting with `# `). Re-output the FULL revised section
+body -- the accurate existing material plus the integrated candidate updates --
+as prose (or a bulleted list where that fits). Do not put any heading line (a
+line starting with `# `) anywhere in the body -- the caller renders the section
+heading. No commentary, no apology. Only the section body, ending with a single
+newline.
 {% endif %}
 """
 
