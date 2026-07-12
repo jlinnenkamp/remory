@@ -79,4 +79,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for dev setup, the fake-claude testing pa
 
 ## License
 
-[AGPL-3.0-or-later](LICENSE). If you run a modified version of Remory as a service for others, the AGPL's network-use clause applies — but Remory is a local CLI, so the network-use clause rarely activates.
+[AGPL-3.0-or-later](LICENSE).

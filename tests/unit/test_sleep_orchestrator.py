@@ -390,6 +390,43 @@ def test_sleep_merge_failure_leaves_state_md_unchanged_raws_still_pending_meta_u
     assert len(pending_after) == 2
 
 
+def test_sleep_degenerate_merge_output_both_attempts_aborts_without_erasing_section(
+    seeded_topic: SeededTopic,
+) -> None:
+    """Core anti-erasure regression: a section whose merge stays degenerate on
+    both attempts aborts the sleep cleanly instead of writing an empty body.
+
+    The first LLM-merged section (skills_and_strengths) draft returns empty
+    twice (first + stricter retry) -> MergeError -> SleepError(stage="merge").
+    state.md must be byte-for-byte unchanged, raws still PENDING, and the
+    pre-sleep backup written.
+    """
+    state_path = paths.state_file(seeded_topic.topic_dir)
+    state_before = state_path.read_bytes()
+
+    backend = FakeBackend(
+        headless_results=[
+            _result(_job_profile_extract_payload(seeded_topic)),
+            _result("   \n"),  # skills draft: degenerate (whitespace-only)
+            _result("# Skills\n"),  # skills draft stricter retry: degenerate (heading)
+        ]
+    )
+    with pytest.raises(SleepError) as excinfo:
+        sleep(topic_dir=seeded_topic.topic_dir, backend=backend)
+    err = excinfo.value
+    assert err.stage == "merge"
+    # (a) state.md byte-for-byte unchanged.
+    assert state_path.read_bytes() == state_before
+    # (b) pending raws untouched -- mark_status never ran.
+    pending_after = list_raw(seeded_topic.topic_dir, status=RawStatus.PENDING)
+    assert len(pending_after) == 2
+    # (c) a backup .bak was written.
+    assert err.backup_path is not None
+    assert err.backup_path.exists()
+    backups = list(paths.backups_dir(seeded_topic.topic_dir).glob("*.bak"))
+    assert len(backups) == 1
+
+
 def test_sleep_marks_consolidated_only_after_state_md_written(
     seeded_topic: SeededTopic,
     monkeypatch: pytest.MonkeyPatch,

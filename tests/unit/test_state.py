@@ -18,6 +18,7 @@ from remory.state import (
     StateParseError,
     StateSchemaMismatchError,
     StateSection,
+    body_has_heading_line,
     read_state,
     render_state,
     validate_state,
@@ -41,6 +42,38 @@ def _sample_doc() -> StateDoc:
             StateSection(title="Hard constraints", body="No relocation.\n"),
         ],
     )
+
+
+# ---------------------------------------------------------------------------
+# body_has_heading_line
+# ---------------------------------------------------------------------------
+
+
+def test_body_has_heading_line_prose_only_returns_false() -> None:
+    assert body_has_heading_line("You are good at deep-focus work.\n") is False
+
+
+def test_body_has_heading_line_mid_body_heading_returns_true() -> None:
+    body = "You started favoring pairing.\n\n# What changed recently\nMore prose.\n"
+    assert body_has_heading_line(body) is True
+
+
+def test_body_has_heading_line_leading_heading_returns_true() -> None:
+    assert body_has_heading_line("# Heading\n\nbody\n") is True
+
+
+def test_body_has_heading_line_heading_inside_fenced_code_block_returns_false() -> None:
+    body = "Here is a snippet:\n\n```python\n# not a heading\nx = 1\n```\n"
+    assert body_has_heading_line(body) is False
+
+
+def test_body_has_heading_line_bare_hash_without_trailing_space_returns_false() -> None:
+    # The parser boundary requires ``"# "`` (trailing space); a bare ``"#"`` is body.
+    assert body_has_heading_line("#\n") is False
+
+
+def test_body_has_heading_line_hashtag_word_without_trailing_space_returns_false() -> None:
+    assert body_has_heading_line("#tag is not a boundary\n") is False
 
 
 def test_render_state_then_read_state_byte_stable_on_canonical_input(tmp_path: Path) -> None:

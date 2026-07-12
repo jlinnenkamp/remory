@@ -14,6 +14,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   you to consolidate before the extract step slows down or fails. `doctor`
   adds a per-topic WARN row; `sleep` prints a one-line heads-up before
   extracting and consolidates anyway.
+### Fixed
+
+- `remory sleep` no longer silently blanks a section when the model
+  returns empty or heading-only output for it. The merge stage now
+  validates each section's rewrite and retries once with a stricter
+  instruction; if the output is still degenerate it aborts the sleep
+  cleanly — `state.md` untouched, raw entries left pending, the
+  pre-sleep backup in place — instead of writing an empty section and
+  reporting success.
+- `remory chat` now tells you when it couldn't capture a conversation as
+  a raw entry (an unreadable or missing transcript after a clean session),
+  pointing at the Claude transcript on disk so your words are recoverable
+  — instead of failing silently with only the absent "Captured chat as…"
+  line as a cue.
 
 ## [0.2.0] - 2026-07-12
 

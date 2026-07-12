@@ -145,6 +145,16 @@ existing material that remains accurate. Drop or correct material that the
 new evidence contradicts. Address the user in second person. Do NOT include
 the section heading -- output only the body of this section, ending with a
 single newline.
+{% if stricter %}
+
+IMPORTANT: your previous attempt was empty, OR contained a Markdown heading
+line (a line starting with `# `). Output the FULL rewritten section body -- the
+accurate existing material plus the integrated candidate updates -- as prose
+(or a bulleted list where that fits). Do not put any heading line (a line
+starting with `# `) anywhere in the body -- the caller renders the section
+heading. No commentary, no apology. Only the section body, ending with a single
+newline.
+{% endif %}
 """
 
 
@@ -173,6 +183,16 @@ DRAFT>>>
 
 Output a revised body for this section only. No heading. End with a single
 newline.
+{% if stricter %}
+
+IMPORTANT: your previous revised output was empty, OR contained a Markdown
+heading line (a line starting with `# `). Re-output the FULL revised section
+body -- the accurate existing material plus the integrated candidate updates --
+as prose (or a bulleted list where that fits). Do not put any heading line (a
+line starting with `# `) anywhere in the body -- the caller renders the section
+heading. No commentary, no apology. Only the section body, ending with a single
+newline.
+{% endif %}
 """
 
 
@@ -297,8 +317,12 @@ def render_extract_prompt(ctx: ExtractContext, *, stricter: bool = False) -> str
     )
 
 
-def render_merge_prompt(ctx: MergeContext) -> str:
-    """Render the per-section merge prompt."""
+def render_merge_prompt(ctx: MergeContext, *, stricter: bool = False) -> str:
+    """Render the per-section merge prompt.
+
+    ``stricter=True`` appends the anti-degeneracy clamp used on retry after
+    a first attempt returned empty or heading-only output.
+    """
     template = _env.from_string(MERGE_TEMPLATE)
     return template.render(
         persona=ctx.persona,
@@ -306,11 +330,16 @@ def render_merge_prompt(ctx: MergeContext) -> str:
         section=ctx.section,
         current_section_text=ctx.current_section_text,
         candidates=ctx.candidates,
+        stricter=stricter,
     )
 
 
-def render_merge_revise_prompt(ctx: MergeContext, draft: str) -> str:
-    """Render the generate-then-revise prompt for an already-drafted section."""
+def render_merge_revise_prompt(ctx: MergeContext, draft: str, *, stricter: bool = False) -> str:
+    """Render the generate-then-revise prompt for an already-drafted section.
+
+    ``stricter=True`` appends the anti-degeneracy clamp used on retry after
+    a first revise attempt returned empty or heading-only output.
+    """
     template = _env.from_string(MERGE_REVISE_TEMPLATE)
     return template.render(
         persona=ctx.persona,
@@ -318,6 +347,7 @@ def render_merge_revise_prompt(ctx: MergeContext, draft: str) -> str:
         section=ctx.section,
         current_section_text=ctx.current_section_text,
         draft=draft,
+        stricter=stricter,
     )
 
 
