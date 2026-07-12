@@ -14,7 +14,7 @@ import pytest
 from remory import paths
 from remory.backends.base import HeadlessMeta, HeadlessResult
 from remory.locking import LockBusyError, topic_lock
-from remory.raw import RawStatus, list_raw
+from remory.raw import RawFrontmatter, RawSource, RawStatus, list_raw, write_raw
 from remory.schema import load_builtin
 from remory.sleep import (
     SectionOutcome,
@@ -23,6 +23,7 @@ from remory.sleep import (
     SleepStatus,
     sleep,
 )
+from remory.sleep import extract as extract_mod
 from remory.state import (
     StateDoc,
     StateFrontmatter,
@@ -814,71 +815,192 @@ def test_sleep_preserved_drift_leaves_state_md_canonical_no_strict_regression(
 
 
 # ---------------------------------------------------------------------------
-# Oversized-pending heads-up (warning only)
+# Large-pending batching heads-up (informational)
 # ---------------------------------------------------------------------------
 
 
-def test_sleep_oversized_pending_emits_heads_up_line_and_warning_log_then_consolidates(
+def _two_batch_responses(seeded: SeededTopic) -> list[HeadlessResult]:
+    """Responses for a 2-batch job-profile run.
+
+    Two extract payloads (one per batch), then the per-section merge and
+    critique responses. Batch 1's payload feeds the LLM-merged sections;
+    batch 2's feeds the append-only ``evidence_log``.
+    """
+    paths_list = list(seeded.pending_paths)
+    p0 = paths_list[0]
+    p1 = paths_list[1] if len(paths_list) > 1 else paths_list[0]
+    rel0 = f"raw/{p0.parent.name}/{p0.name}"
+    rel1 = f"raw/{p1.parent.name}/{p1.name}"
+    payload0 = json.dumps(
+        {
+            "skills_and_strengths": [{"text": "solo deep-focus work", "evidence": rel0}],
+            "hard_constraints": [{"text": "no relocation 2y", "evidence": rel0}],
+        }
+    )
+    payload1 = json.dumps(
+        {
+            "evidence_log": [{"text": "Logged insight", "evidence": rel1}],
+        }
+    )
+    return [
+        _result(payload0),
+        _result(payload1),
+        _result("(skills) drafted body\n"),
+        _result("(skills) revised body\n"),
+        _result("(constraints) drafted body\n"),
+        _result("(constraints) revised body\n"),
+        _result("# Review\n\nLooks consistent.\n"),
+    ]
+
+
+def test_sleep_multi_batch_emits_batch_count_and_per_batch_progress_then_consolidates(
     seeded_topic: SeededTopic,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Past the (patched-small) size heuristic, the preamble warns via the
-    progress callback and a WARNING log, then extract proceeds normally."""
-    from remory import raw
-
-    monkeypatch.setattr(raw, "PENDING_CHARS_WARN_THRESHOLD", 10)
+    """A small (patched) batch budget forces two extract batches; the preamble
+    reports the batch count and extract emits per-batch progress, then the run
+    consolidates normally."""
+    # Each seeded body is "raw entry N\n" == 12 chars; budget 15 forces one
+    # entry per batch (12 + 12 > 15).
+    monkeypatch.setattr(extract_mod, "EXTRACT_BATCH_CHARS", 15)
     captured: list[str] = []
-    backend = FakeBackend(headless_results=_all_responses_for_full_pipeline(seeded_topic))
+    backend = FakeBackend(headless_results=_two_batch_responses(seeded_topic))
 
-    with caplog.at_level(logging.WARNING, logger="remory.sleep.orchestrator"):
+    with caplog.at_level(logging.INFO, logger="remory.sleep.orchestrator"):
         result = sleep(
             topic_dir=seeded_topic.topic_dir,
             backend=backend,
             progress=captured.append,
         )
 
-    # User-facing heads-up. Written bodies gain a trailing newline, so
-    # "raw entry 0\n" + "raw entry 1\n" = 24 chars over the 2 entries.
-    heads_up = [line for line in captured if line.startswith("Heads-up:")]
+    # Up-front informational heads-up naming the batch count (no "fail" wording).
+    heads_up = [line for line in captured if "extracting in 2 batches" in line]
     assert len(heads_up) == 1
-    assert "2 pending entries (24 chars) is a lot" in heads_up[0]
-    assert "Consolidating anyway" in heads_up[0]
-    # Durable WARNING record with the structured metrics.
-    warn_records = [
-        r
-        for r in caplog.records
-        if r.levelno == logging.WARNING and getattr(r, "pending_chars", None) is not None
-    ]
-    assert len(warn_records) == 1
-    rec = warn_records[0]
+    assert "2 pending entries (24 chars)" in heads_up[0]
+    assert "fail" not in heads_up[0]
+    # Per-batch progress from extract itself.
+    assert "Extracting batch 1/2…" in captured
+    assert "Extracting batch 2/2…" in captured
+    # Durable INFO record with the structured batch metric.
+    info_records = [r for r in caplog.records if getattr(r, "batch_count", None) is not None]
+    assert len(info_records) == 1
+    rec = info_records[0]
+    assert getattr(rec, "batch_count", None) == 2
     assert getattr(rec, "stage", None) == "extract"
     assert getattr(rec, "pending_count", None) == 2
-    assert getattr(rec, "pending_chars", None) == 24
-    assert getattr(rec, "topic", None) == seeded_topic.topic_dir.name
-    # The warning does NOT abort: the run still consolidated.
+    # Two backend extract calls (one per batch) were made.
     assert result.status is SleepStatus.SUCCESS
     assert result.consolidated_count == 2
 
 
-def test_sleep_under_threshold_pending_emits_no_heads_up_line(
+def test_sleep_single_batch_emits_no_batch_heads_up_line(
     seeded_topic: SeededTopic,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Under the (default, large) threshold, no heads-up line and no
-    pending-volume WARNING record."""
+    """Under the (default, large) budget everything fits in one batch, so no
+    batch-count heads-up line and no batch INFO record."""
     captured: list[str] = []
     backend = FakeBackend(headless_results=_all_responses_for_full_pipeline(seeded_topic))
 
-    with caplog.at_level(logging.WARNING, logger="remory.sleep.orchestrator"):
+    with caplog.at_level(logging.INFO, logger="remory.sleep.orchestrator"):
         sleep(
             topic_dir=seeded_topic.topic_dir,
             backend=backend,
             progress=captured.append,
         )
 
-    assert not any(line.startswith("Heads-up:") for line in captured)
-    assert not any(getattr(r, "pending_chars", None) is not None for r in caplog.records)
+    assert not any("extracting in" in line for line in captured)
+    assert not any(getattr(r, "batch_count", None) is not None for r in caplog.records)
+
+
+def test_sleep_multi_batch_with_single_oversized_entry_notes_it_may_still_fail(
+    seeded_topic_factory: Callable[..., SeededTopic],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When one raw entry's own body exceeds a batch budget, the heads-up still
+    flags that extraction may fail for it (bodies are never sub-split)."""
+    monkeypatch.setattr(extract_mod, "EXTRACT_BATCH_CHARS", 30)
+    seeded = seeded_topic_factory(pending_count=1)
+    # Add one oversized pending entry (body > budget) after the small one.
+    big_body = "x" * 100
+    with topic_lock(seeded.topic_dir):
+        write_raw(
+            seeded.topic_dir,
+            frontmatter=RawFrontmatter(
+                created=datetime(2026, 5, 9, 9, 30, tzinfo=UTC),
+                source=RawSource.CHAT,
+                status=RawStatus.PENDING,
+                session_id="sess-big",
+            ),
+            body=big_body,
+        )
+    captured: list[str] = []
+    # Empty extract payloads per batch -> no candidates -> no merge calls; a
+    # single critique response completes the (merge_and_critique) run.
+    backend = FakeBackend(
+        headless_results=[
+            _result("{}"),
+            _result("{}"),
+            _result("# Review\n\nok\n"),
+        ]
+    )
+
+    sleep(topic_dir=seeded.topic_dir, backend=backend, progress=captured.append)
+
+    heads_up = [line for line in captured if "extracting in 2 batches" in line]
+    assert len(heads_up) == 1
+    assert "One entry is itself oversized" in heads_up[0]
+    assert "extraction may still fail for it." in heads_up[0]
+    # The oversized body length (stored with a trailing newline) is reported.
+    assert f"({len(big_body) + 1} chars)" in heads_up[0]
+
+
+def test_sleep_lone_oversized_entry_emits_caveat_only_no_batch_line(
+    seeded_topic_factory: Callable[..., SeededTopic],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A SINGLE pending entry larger than one batch (total still under the 200k
+    warn threshold) has batch_count == 1, so the "extracting in K batches" line
+    is absent, but the oversized-entry caveat must still fire -- it is the one
+    failure mode batching can't fix."""
+    monkeypatch.setattr(extract_mod, "EXTRACT_BATCH_CHARS", 30)
+    seeded = seeded_topic_factory(pending_count=0)
+    big_body = "x" * 100
+    with topic_lock(seeded.topic_dir):
+        write_raw(
+            seeded.topic_dir,
+            frontmatter=RawFrontmatter(
+                created=datetime(2026, 5, 9, 9, 30, tzinfo=UTC),
+                source=RawSource.CHAT,
+                status=RawStatus.PENDING,
+                session_id="sess-big",
+            ),
+            body=big_body,
+        )
+    captured: list[str] = []
+    # Empty extract payload -> no candidates -> no merge calls; one critique
+    # response completes the (merge_and_critique) run.
+    backend = FakeBackend(
+        headless_results=[
+            _result("{}"),
+            _result("# Review\n\nok\n"),
+        ]
+    )
+
+    with caplog.at_level(logging.INFO, logger="remory.sleep.orchestrator"):
+        sleep(topic_dir=seeded.topic_dir, backend=backend, progress=captured.append)
+
+    caveat = [line for line in captured if "One entry is itself oversized" in line]
+    assert len(caveat) == 1
+    assert "extraction may still fail for it." in caveat[0]
+    assert f"({len(big_body) + 1} chars)" in caveat[0]
+    # batch_count == 1: no "extracting in K batches" phrasing anywhere.
+    assert not any("extracting in" in line for line in captured)
+    info_records = [r for r in caplog.records if getattr(r, "batch_count", None) is not None]
+    assert len(info_records) == 1
+    assert getattr(info_records[0], "batch_count", None) == 1
 
 
 # ---------------------------------------------------------------------------

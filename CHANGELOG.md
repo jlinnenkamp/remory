@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `remory sleep` splits the extract step into batches when a topic has a
+  large pending pile, so consolidation no longer fails on oversized input;
+  `sleep` shows per-batch progress, and the "large pending" warning
+  (doctor + sleep) now notes the batch count instead of a possible
+  failure. A single raw entry larger than one batch is still flagged as
+  possibly failing (it can't be split).
+
 ## [0.2.1] - 2026-07-12
 
 ### Added

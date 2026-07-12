@@ -253,15 +253,20 @@ def test_check_topic_emits_fail_row_when_meta_yaml_unparseable(
     assert rows[0].status is CheckStatus.FAIL
 
 
-def test_check_topic_emits_pending_oversized_warn_row_when_bodies_exceed_threshold(
+def test_check_topic_emits_pending_oversized_warn_row_with_batch_count_no_fail_wording(
     seeded_topic_factory: Callable[..., SeededTopic],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Past the (patched-small) heuristic size, a per-topic WARN row nudges
-    the user to consolidate before extract slows or fails."""
+    """Past the (patched-small) heuristic size, a per-topic WARN row nudges the
+    user to consolidate and names the batch count -- no "fail" wording in the
+    normal case (no single oversized entry)."""
     from remory import raw
+    from remory.sleep import extract as extract_mod
 
     monkeypatch.setattr(raw, "PENDING_CHARS_WARN_THRESHOLD", 10)
+    # Budget 15 splits the two 12-char bodies into two batches; neither body is
+    # itself oversized.
+    monkeypatch.setattr(extract_mod, "EXTRACT_BATCH_CHARS", 15)
     seeded = seeded_topic_factory(pending_count=2)
     rows = _check_topic(seeded.topic_dir, strict=False)
     oversized = [r for r in rows if r.id.endswith("/pending_oversized")]
@@ -271,14 +276,93 @@ def test_check_topic_emits_pending_oversized_warn_row_when_bodies_exceed_thresho
     # Written bodies gain a trailing newline: "raw entry 0\n" + "raw entry 1\n"
     # = 24 chars over the 2 entries.
     assert "2 pending entries (24 chars)" in row.detail
-    expected_tail = f"run 'remory sleep {seeded.topic_dir.name}' before extract slows or fails."
-    assert expected_tail in row.detail
+    assert "sleep will extract this in 2 batches" in row.detail
+    assert f"'remory sleep {seeded.topic_dir.name}' to consolidate." in row.detail
+    assert "fail" not in row.detail
+
+
+def test_check_topic_pending_oversized_row_flags_single_oversized_entry(
+    seeded_topic_factory: Callable[..., SeededTopic],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A single raw entry larger than one batch is flagged as possibly failing
+    (bodies are never sub-split), unlike the normal multi-batch case."""
+    from datetime import UTC, datetime
+
+    from remory import raw
+    from remory.locking import topic_lock
+    from remory.raw import RawFrontmatter, RawSource, RawStatus, write_raw
+    from remory.sleep import extract as extract_mod
+
+    monkeypatch.setattr(raw, "PENDING_CHARS_WARN_THRESHOLD", 10)
+    monkeypatch.setattr(extract_mod, "EXTRACT_BATCH_CHARS", 30)
+    seeded = seeded_topic_factory(pending_count=1)
+    big_body = "x" * 100
+    with topic_lock(seeded.topic_dir):
+        write_raw(
+            seeded.topic_dir,
+            frontmatter=RawFrontmatter(
+                created=datetime(2026, 5, 9, 9, 30, tzinfo=UTC),
+                source=RawSource.CHAT,
+                status=RawStatus.PENDING,
+                session_id="sess-big",
+            ),
+            body=big_body,
+        )
+    rows = _check_topic(seeded.topic_dir, strict=False)
+    oversized = [r for r in rows if r.id.endswith("/pending_oversized")]
+    assert len(oversized) == 1
+    row = oversized[0]
+    assert row.status is CheckStatus.WARN
+    assert "One entry is itself oversized" in row.detail
+    assert "extraction may still fail for it." in row.detail
+    assert f"({len(big_body) + 1} chars)" in row.detail
+
+
+def test_check_topic_pending_oversized_row_fires_for_lone_oversized_entry_under_threshold(
+    seeded_topic_factory: Callable[..., SeededTopic],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A SINGLE entry larger than one batch, with the total pile UNDER the 200k
+    warn threshold, still surfaces: the row fires on the oversized-entry
+    condition alone (independent of the char threshold) and leads with the
+    caveat. batch_count == 1, so it says "1 batches" but the caveat is the
+    point."""
+    from datetime import UTC, datetime
+
+    from remory.locking import topic_lock
+    from remory.raw import RawFrontmatter, RawSource, RawStatus, write_raw
+    from remory.sleep import extract as extract_mod
+
+    # Threshold left at its default (200k); only the batch budget is shrunk.
+    monkeypatch.setattr(extract_mod, "EXTRACT_BATCH_CHARS", 30)
+    seeded = seeded_topic_factory(pending_count=0)
+    big_body = "x" * 100
+    with topic_lock(seeded.topic_dir):
+        write_raw(
+            seeded.topic_dir,
+            frontmatter=RawFrontmatter(
+                created=datetime(2026, 5, 9, 9, 30, tzinfo=UTC),
+                source=RawSource.CHAT,
+                status=RawStatus.PENDING,
+                session_id="sess-big",
+            ),
+            body=big_body,
+        )
+    rows = _check_topic(seeded.topic_dir, strict=False)
+    oversized = [r for r in rows if r.id.endswith("/pending_oversized")]
+    assert len(oversized) == 1
+    row = oversized[0]
+    assert row.status is CheckStatus.WARN
+    assert row.detail.startswith("One entry is itself oversized")
+    assert "extraction may still fail for it." in row.detail
+    assert f"({len(big_body) + 1} chars)" in row.detail
 
 
 def test_check_topic_omits_pending_oversized_row_when_under_threshold(
     seeded_topic_factory: Callable[..., SeededTopic],
 ) -> None:
-    """Under the threshold, doctor stays quiet — no OK/WARN oversized row."""
+    """Under the threshold and with no oversized entry, doctor stays quiet."""
     seeded = seeded_topic_factory(pending_count=2)
     rows = _check_topic(seeded.topic_dir, strict=False)
     assert not any(r.id.endswith("/pending_oversized") for r in rows)

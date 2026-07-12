@@ -9,6 +9,20 @@ Public surface:
   the retry-with-stricter sub-policy has been exhausted, or on schema-id
   validation failures).
 * :func:`extract` -- the entry point.
+* :func:`extract_batch_count` -- how many char-budget batches ``pending``
+  splits into (pure; used by the doctor + sleep heads-up).
+* :func:`oversized_entries` -- pending entries whose own body exceeds one
+  batch budget (pure; those can still fail because a body is never split).
+
+Batching (as of 0.3.0):
+
+* :data:`EXTRACT_BATCH_CHARS` caps the total character size of raw bodies
+  sent into a single extractor prompt. ``extract`` partitions ``pending``
+  into contiguous chronological batches under that cap, runs the stage-1
+  call once per batch, and unions the results. A single raw entry whose
+  body alone exceeds the budget becomes its own (still-oversized) batch --
+  bodies are never sub-split. One batch (``k == 1``) is byte-identical to
+  the pre-batching single call.
 
 Retry policy (as of Phase 3):
 
@@ -18,14 +32,16 @@ Retry policy (as of Phase 3):
   hand-handled here: on first occurrence we re-render the prompt with
   ``stricter=True`` and call again (still under the same ``tenacity``
   policy for invocation errors). A second ``BackendOutputError`` raises
-  :class:`ExtractError`.
+  :class:`ExtractError`. The retry policy runs **per batch**; any batch
+  that fails after its stricter retry propagates :class:`ExtractError`
+  and aborts the whole extract (unchanged all-or-nothing).
 """
 
 from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -52,14 +68,25 @@ from remory.sleep.prompts import (
 from remory.topic import Topic
 
 __all__ = [
+    "EXTRACT_BATCH_CHARS",
     "ExtractCandidate",
     "ExtractError",
     "ExtractResult",
     "extract",
+    "extract_batch_count",
+    "oversized_entries",
 ]
 
 
 _log = logging.getLogger("remory.sleep.extract")
+
+
+# Cap on the total character size of raw bodies sent into a single
+# extractor prompt. Headroom under ``raw.PENDING_CHARS_WARN_THRESHOLD``
+# (200k) leaves room for the schema/persona/boilerplate framing. Read via
+# the module (``extract.EXTRACT_BATCH_CHARS``) so tests can monkeypatch it;
+# the batching helpers resolve it at call time.
+EXTRACT_BATCH_CHARS = 120_000
 
 
 # ---------------------------------------------------------------------------
@@ -183,42 +210,85 @@ def _invoke_with_invocation_retries(
 
 
 # ---------------------------------------------------------------------------
+# Batching (pure helpers)
+# ---------------------------------------------------------------------------
+
+
+def _partition_by_chars(pending: Sequence[RawEntry], budget: int) -> list[list[RawEntry]]:
+    """Partition ``pending`` into contiguous batches under ``budget`` chars.
+
+    Greedy: accumulate entries **in order** until the next one would push the
+    running total past ``budget``, then start a new batch. A single entry
+    whose own body exceeds ``budget`` gets its own (still-oversized) batch --
+    bodies are never sub-split. Never emits empty batches.
+
+    Input order is chronological (``list_raw``'s sort), so batches partition
+    ``pending`` without overlap and preserve chronology; no dedup is needed.
+    """
+    batches: list[list[RawEntry]] = []
+    current: list[RawEntry] = []
+    current_chars = 0
+    for entry in pending:
+        entry_chars = len(entry.body)
+        if current and current_chars + entry_chars > budget:
+            batches.append(current)
+            current = []
+            current_chars = 0
+        current.append(entry)
+        current_chars += entry_chars
+    if current:
+        batches.append(current)
+    return batches
+
+
+def _merge_results(results: Sequence[ExtractResult]) -> ExtractResult:
+    """Union a sequence of per-batch results into one :class:`ExtractResult`.
+
+    Candidates for the same section id are concatenated across results in
+    ``results`` order (which is batch order, i.e. chronological). The models
+    are frozen, so a fresh dict is built and a new :class:`ExtractResult`
+    constructed.
+    """
+    merged: dict[str, tuple[ExtractCandidate, ...]] = {}
+    for result in results:
+        for section_id, candidates in result.candidates_by_section.items():
+            merged[section_id] = merged.get(section_id, ()) + candidates
+    return ExtractResult(candidates_by_section=merged)
+
+
+def extract_batch_count(pending: Sequence[RawEntry]) -> int:
+    """Number of extractor batches ``pending`` splits into (at least 1)."""
+    return max(1, len(_partition_by_chars(pending, EXTRACT_BATCH_CHARS)))
+
+
+def oversized_entries(pending: Sequence[RawEntry]) -> list[RawEntry]:
+    """Pending entries whose own body exceeds one batch budget.
+
+    These become their own (still-oversized) batch -- extraction can still
+    time out or garble for them because a single body is never sub-split.
+    """
+    return [e for e in pending if len(e.body) > EXTRACT_BATCH_CHARS]
+
+
+# ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
 
 
-def extract(
+def _extract_batch(
     *,
     backend: Backend,
     topic: Topic,
-    pending: Sequence[RawEntry],
+    batch: Sequence[RawEntry],
+    valid_section_ids: frozenset[str],
 ) -> ExtractResult:
-    """Run stage 1: extract candidate updates from ``pending`` raw entries.
+    """Run stage 1 for a single batch of raw entries.
 
-    Preconditions:
-        * ``pending`` is non-empty.
-        * Every entry in ``pending`` has ``frontmatter.status == PENDING``.
-
-    Both preconditions raise :class:`ExtractError`.
-
-    Retry policy:
-        * ``BackendTimeoutError`` / ``BackendInvocationError`` -> retried up
-          to 3 attempts with exponential backoff (via tenacity).
-        * ``BackendOutputError`` -> hand-handled: first occurrence triggers
-          one retry with ``stricter=True``; second occurrence raises
-          :class:`ExtractError`.
+    Carries the retry policy: invocation errors are retried by tenacity;
+    a ``BackendOutputError`` triggers one stricter retry, and a second one
+    raises :class:`ExtractError`.
     """
-    if not pending:
-        raise ExtractError("extract precondition violated: pending must be non-empty")
-    non_pending = [e for e in pending if e.frontmatter.status is not RawStatus.PENDING]
-    if non_pending:
-        names = [str(e.path) for e in non_pending]
-        raise ExtractError(
-            f"extract precondition violated: {len(non_pending)} entries are not PENDING: {names}"
-        )
-
-    valid_section_ids = frozenset(s.id for s in topic.schema.sections)
-    raw_views = build_raw_views(tuple(pending))
+    raw_views = build_raw_views(tuple(batch))
     ctx = ExtractContext(
         schema=topic.schema,
         knobs=topic.meta.knobs,
@@ -253,3 +323,66 @@ def extract(
             raise ExtractError(
                 f"extract response remained malformed after stricter retry: {second_output_error}"
             ) from second_output_error
+
+
+def extract(
+    *,
+    backend: Backend,
+    topic: Topic,
+    pending: Sequence[RawEntry],
+    progress: Callable[[str], None] | None = None,
+) -> ExtractResult:
+    """Run stage 1: extract candidate updates from ``pending`` raw entries.
+
+    Preconditions:
+        * ``pending`` is non-empty.
+        * Every entry in ``pending`` has ``frontmatter.status == PENDING``.
+
+    Both preconditions raise :class:`ExtractError`.
+
+    Batching: ``pending`` is partitioned into contiguous chronological
+    batches under :data:`EXTRACT_BATCH_CHARS`; :func:`_extract_batch` runs
+    once per batch and the per-batch results are unioned. One batch
+    (``k == 1``) makes exactly one backend call, byte-identical to the
+    pre-batching behaviour. ``progress`` (if given) is called with
+    ``"Extracting batch i/k…"`` before each batch so a multi-batch extract
+    does not look hung.
+
+    Retry policy (per batch):
+        * ``BackendTimeoutError`` / ``BackendInvocationError`` -> retried up
+          to 3 attempts with exponential backoff (via tenacity).
+        * ``BackendOutputError`` -> hand-handled: first occurrence triggers
+          one retry with ``stricter=True``; second occurrence raises
+          :class:`ExtractError`, which aborts the whole extract.
+    """
+    if not pending:
+        raise ExtractError("extract precondition violated: pending must be non-empty")
+    non_pending = [e for e in pending if e.frontmatter.status is not RawStatus.PENDING]
+    if non_pending:
+        names = [str(e.path) for e in non_pending]
+        raise ExtractError(
+            f"extract precondition violated: {len(non_pending)} entries are not PENDING: {names}"
+        )
+
+    valid_section_ids = frozenset(s.id for s in topic.schema.sections)
+    batches = _partition_by_chars(pending, EXTRACT_BATCH_CHARS)
+    batch_count = len(batches)
+    _log.info(
+        "extract: %d pending entries in %d batch(es)",
+        len(pending),
+        batch_count,
+    )
+
+    results: list[ExtractResult] = []
+    for index, batch in enumerate(batches, start=1):
+        if progress is not None:
+            progress(f"Extracting batch {index}/{batch_count}…")
+        results.append(
+            _extract_batch(
+                backend=backend,
+                topic=topic,
+                batch=batch,
+                valid_section_ids=valid_section_ids,
+            )
+        )
+    return _merge_results(results)

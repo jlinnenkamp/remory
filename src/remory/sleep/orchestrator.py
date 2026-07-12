@@ -66,11 +66,15 @@ from remory.raw import (
     list_raw,
     mark_status,
     pending_char_count,
-    pending_is_oversized,
 )
 from remory.schema import SchemaSection
 from remory.sleep.critique import CritiqueError, write_review
-from remory.sleep.extract import ExtractError, extract
+from remory.sleep.extract import (
+    ExtractError,
+    extract,
+    extract_batch_count,
+    oversized_entries,
+)
 from remory.sleep.merge import MergeError, append_only_merge, merge_section
 from remory.state import (
     StateDoc,
@@ -362,26 +366,45 @@ def _sleep_under_lock(
             notes=(),
         )
 
-    # Oversized-pending heads-up (warning only; NOT an abort). extract sends
-    # every pending body into one LLM prompt with no ceiling; past a
-    # heuristic size the call slows or fails opaquely. Warn once, then
-    # consolidate anyway. Lives here so ``--if-due`` benefits too.
+    # Large-pending heads-up (informational; NOT an abort). extract splits a
+    # large pending pile into char-budget batches, so it no longer fails on
+    # oversized input; we just tell the user how many batches to expect.
+    # Lives here so ``--if-due`` benefits too. The one residual failure mode
+    # is a single raw entry larger than one batch (bodies are never
+    # sub-split) -- flag that explicitly.
     pending_chars = pending_char_count(pending)
-    if pending_is_oversized(pending_chars):
-        _log.warning(
-            "sleep: pending volume is large; extract may be slow or fail",
+    batch_count = extract_batch_count(pending)
+    over = oversized_entries(pending)
+    if batch_count > 1 or over:
+        parts: list[str] = []
+        if batch_count > 1:
+            parts.append(
+                f"{format_pending_volume(len(pending), pending_chars)} — "
+                f"extracting in {batch_count} batches…"
+            )
+        if over:
+            # Fires independent of batch count: a lone entry whose own body
+            # exceeds one batch (bodies are never sub-split) can still fail,
+            # even when it is the only pending entry (batch_count == 1).
+            parts.append(
+                f"One entry is itself oversized "
+                f"({max(len(e.body) for e in over)} chars); "
+                f"extraction may still fail for it."
+            )
+        heads_up = " ".join(parts)
+        _log.info(
+            "sleep: %s",
+            heads_up,
             extra={
                 "sleep_run_id": run_id,
                 "topic": topic_dir.name,
                 "stage": "extract",
                 "pending_count": len(pending),
                 "pending_chars": pending_chars,
+                "batch_count": batch_count,
             },
         )
-        _emit(
-            f"Heads-up: {format_pending_volume(len(pending), pending_chars)} is a lot "
-            f"— extract may be slow or fail. Consolidating anyway…"
-        )
+        _emit(heads_up)
 
     # Step 3: extract.
     extract_extra = {"sleep_run_id": run_id, "topic": topic_dir.name, "stage": "extract"}
@@ -391,7 +414,7 @@ def _sleep_under_lock(
         f"{'entry' if len(pending) == 1 else 'entries'}..."
     )
     try:
-        extract_result = extract(backend=backend, topic=topic, pending=pending)
+        extract_result = extract(backend=backend, topic=topic, pending=pending, progress=_emit)
     except ExtractError as exc:
         _log.error("sleep: extract failed", extra=extract_extra)
         raise SleepError(
