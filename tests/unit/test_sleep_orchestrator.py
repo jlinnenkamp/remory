@@ -27,6 +27,7 @@ from remory.state import (
     StateDoc,
     StateFrontmatter,
     StateSection,
+    is_canonical,
     read_state,
     write_state,
 )
@@ -579,16 +580,47 @@ def _seed_state_with_drift_section(
         write_state(state_path, doc)
 
 
-def test_sleep_drops_drift_section_with_warning_log_and_note_and_with_warnings_status(
+def _seed_state_with_drift_sections(
+    seeded: SeededTopic,
+    *,
+    drift: list[tuple[str, str]],
+) -> None:
+    """Overwrite state.md with schema sections plus extra drift sections.
+
+    ``drift`` is a list of ``(title, body)`` appended after the schema
+    sections, in the given order, so tests can pin the source order the
+    orchestrator must preserve.
+    """
+    schema = load_builtin(seeded.schema_name)
+    sections: list[StateSection] = [StateSection(title=s.title, body="\n") for s in schema.sections]
+    sections.extend(StateSection(title=title, body=body) for title, body in drift)
+    doc = StateDoc(
+        frontmatter=StateFrontmatter(
+            schema=seeded.schema_name,
+            schema_version=schema.version,
+            last_consolidated=None,
+            entries_consolidated=0,
+        ),
+        sections=sections,
+    )
+    state_path = paths.state_file(seeded.topic_dir)
+    with topic_lock(seeded.topic_dir):
+        write_state(state_path, doc)
+
+
+def test_sleep_preserves_drift_section_with_warning_log_and_note_and_with_warnings_status(
     seeded_topic: SeededTopic,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Drift section is dropped with a WARNING log + note + WITH_WARNINGS status.
+    """Drift section is preserved with a WARNING log + note + WITH_WARNINGS status.
 
     Pre-seed state.md with sections matching the job-profile schema plus
     one extra "X-orphan" section. After sleep, the rewritten state.md
-    must NOT contain the orphan, but the user has a recovery path: the
-    pre-sleep .bak captures the original. The drift is loud, not silent.
+    must STILL contain the orphan -- carried through verbatim at the end
+    of the document -- because the README invites users to edit
+    state.md. The preservation is loud, not silent: a WARNING log + a
+    note + the WITH_WARNINGS status. The pre-sleep .bak remains an
+    additional recovery path.
     """
     drift_title = "X-orphan"
     drift_body = "user-authored content the schema does not know about\n"
@@ -598,10 +630,12 @@ def test_sleep_drops_drift_section_with_warning_log_and_note_and_with_warnings_s
     with caplog.at_level(logging.WARNING, logger="remory.sleep.orchestrator"):
         result = sleep(topic_dir=seeded_topic.topic_dir, backend=backend)
 
-    # Status flips to WITH_WARNINGS purely because of the drop.
+    # Status flips to WITH_WARNINGS purely because of the preserved drift.
     assert result.status is SleepStatus.SUCCESS_WITH_WARNINGS
-    # Note is present (literal format pinned).
-    expected_note = f"dropped drift section '{drift_title}' (not in schema; see logs)"
+    # Note is present (literal format pinned) and mentions preservation + title.
+    expected_note = (
+        f"preserved section '{drift_title}' (not in schema; kept at the end of state.md)"
+    )
     assert expected_note in result.notes
     # Exactly one drift WARNING record, with the structured extras we promised.
     drift_records = [
@@ -614,13 +648,44 @@ def test_sleep_drops_drift_section_with_warning_log_and_note_and_with_warnings_s
     assert getattr(rec, "stage", None) == "merge"
     assert getattr(rec, "topic", None) == seeded_topic.topic_dir.name
     assert getattr(rec, "sleep_run_id", None) == result.run_id
-    assert getattr(rec, "dropped_content_preview", None) == drift_body[:200]
-    # Rewritten state.md no longer carries the orphan.
+    assert getattr(rec, "preserved_content_preview", None) == drift_body[:200]
+    # Rewritten state.md STILL carries the orphan, positioned AFTER all
+    # schema sections, with its body intact.
     state_after = read_state(paths.state_file(seeded_topic.topic_dir))
-    assert drift_title not in {s.title for s in state_after.sections}
-    # Backup exists at result.backup_path; it is the recovery path.
+    titles = [s.title for s in state_after.sections]
+    assert drift_title in titles
+    schema = load_builtin("job-profile")
+    schema_titles = [s.title for s in schema.sections]
+    assert titles == [*schema_titles, drift_title]
+    preserved = next(s for s in state_after.sections if s.title == drift_title)
+    assert preserved.body.strip() == drift_body.strip()
+    # Backup exists at result.backup_path; it is an additional recovery path.
     assert result.backup_path is not None
     assert result.backup_path.exists()
+
+
+def test_sleep_preserves_multiple_drift_sections_in_source_order_after_schema_sections(
+    seeded_topic: SeededTopic,
+) -> None:
+    """Two drift sections are carried through in source order, after schema sections.
+
+    Pins ordering: schema sections first (schema order), then the drift
+    sections in the order they appeared in the original state.md.
+    """
+    _seed_state_with_drift_sections(
+        seeded_topic,
+        drift=[("Notes", "first drift body\n"), ("Scratch", "second drift body\n")],
+    )
+    backend = FakeBackend(headless_results=_all_responses_for_full_pipeline(seeded_topic))
+
+    result = sleep(topic_dir=seeded_topic.topic_dir, backend=backend)
+
+    assert result.status is SleepStatus.SUCCESS_WITH_WARNINGS
+    state_after = read_state(paths.state_file(seeded_topic.topic_dir))
+    titles = [s.title for s in state_after.sections]
+    schema = load_builtin("job-profile")
+    schema_titles = [s.title for s in schema.sections]
+    assert titles == [*schema_titles, "Notes", "Scratch"]
 
 
 def test_sleep_no_drift_does_not_emit_warning_or_note_keeps_success_status(
@@ -639,21 +704,21 @@ def test_sleep_no_drift_does_not_emit_warning_or_note_keeps_success_status(
         result = sleep(topic_dir=seeded_topic.topic_dir, backend=backend)
 
     assert result.status is SleepStatus.SUCCESS
-    assert not any("dropped drift section" in n for n in result.notes)
+    assert not any("preserved section" in n for n in result.notes)
     drift_records = [
         r for r in caplog.records if getattr(r, "drift_section_title", None) is not None
     ]
     assert drift_records == []
 
 
-def test_sleep_drift_drop_preview_truncates_to_200_chars(
+def test_sleep_drift_preserve_preview_truncates_to_200_chars(
     seeded_topic: SeededTopic,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """The WARNING record's content preview is exactly the first 200 chars.
 
     No truncation marker, no whitespace tweaks. The user reading the
-    log can copy the preview verbatim and grep the .bak for context.
+    log can copy the preview verbatim and grep for context.
     """
     drift_title = "X-orphan"
     drift_body = ("a" * 500) + "\n"
@@ -669,9 +734,46 @@ def test_sleep_drift_drop_preview_truncates_to_200_chars(
         if r.levelno == logging.WARNING and getattr(r, "drift_section_title", None) == drift_title
     ]
     assert len(drift_records) == 1
-    preview = getattr(drift_records[0], "dropped_content_preview", None)
+    preview = getattr(drift_records[0], "preserved_content_preview", None)
     assert isinstance(preview, str)
     assert preview == "a" * 200
+
+
+def test_sleep_dry_run_proposed_state_md_includes_drift_section(
+    seeded_topic: SeededTopic,
+) -> None:
+    """Dry-run proposed state.md (in notes) includes the preserved drift section."""
+    drift_title = "X-orphan"
+    drift_body = "user-authored content the schema does not know about\n"
+    _seed_state_with_drift_section(seeded_topic, drift_title=drift_title, drift_body=drift_body)
+    extract = _result(_job_profile_extract_payload(seeded_topic))
+    backend = FakeBackend(
+        headless_results=[
+            extract,
+            _result("(skills) draft\n"),
+            _result("(skills) revised\n"),
+            _result("(constraints) draft\n"),
+            _result("(constraints) revised\n"),
+        ]
+    )
+    result = sleep(topic_dir=seeded_topic.topic_dir, backend=backend, dry_run=True)
+    proposed = next(n for n in result.notes if n.startswith("proposed_state_md:"))
+    assert f"# {drift_title}" in proposed
+    assert "user-authored content the schema does not know about" in proposed
+
+
+def test_sleep_preserved_drift_leaves_state_md_canonical_no_strict_regression(
+    seeded_topic: SeededTopic,
+) -> None:
+    """After preserving drift, state.md round-trips as canonical (doctor --strict)."""
+    drift_title = "X-orphan"
+    drift_body = "user-authored content the schema does not know about\n"
+    _seed_state_with_drift_section(seeded_topic, drift_title=drift_title, drift_body=drift_body)
+    backend = FakeBackend(headless_results=_all_responses_for_full_pipeline(seeded_topic))
+
+    sleep(topic_dir=seeded_topic.topic_dir, backend=backend)
+
+    assert is_canonical(paths.state_file(seeded_topic.topic_dir)) is True
 
 
 # ---------------------------------------------------------------------------
