@@ -25,7 +25,16 @@ remory sleep workout           # consolidate the conversation into state.md
 remory state workout           # read what Remory now knows
 ```
 
-If `python3 --version` is below 3.12 (Ubuntu 22.04 ships 3.10), install a 3.12 interpreter first and point pipx at it: `uv python install 3.12 && pipx install --python "$(uv python find 3.12)" git+https://github.com/jlinnenkamp/remory.git`. `pipx reinstall remory` after a Remory update doesn't remember the `--python` flag — pass it again, or use `pipx install --force ...` with the same `--python`.
+The next time you sit down, pick up where you left off — no need to remember which topic:
+
+```bash
+remory continue                # resume your most recent conversation
+remory continue workout        # …or resume a specific topic
+```
+
+`remory continue <topic>` is shorthand for `remory chat <topic> --continue`; with no argument it resumes whichever topic you spoke to most recently. Everything else works as before — `remory sleep` to consolidate, `remory state` to read it back, `remory topics` and `remory stats` to see what's set up. `remory --help` lists the full command set.
+
+If `python3 --version` is below 3.12 (Ubuntu 22.04 ships 3.10), install a 3.12 interpreter first and point pipx at it: `uv python install 3.12 && pipx install --python "$(uv python find 3.12)" git+https://github.com/jlinnenkamp/remory.git`. To upgrade Remory later, run `remory update` — it wraps `pipx upgrade remory` and keeps your interpreter choice; a bare `pipx reinstall` would forget the `--python` flag.
 
 The first time `remory init` launches the wizard, the bundled `claude` CLI will ask you to trust your Remory data directory. Say yes — it's the folder Remory just created for you.
 
